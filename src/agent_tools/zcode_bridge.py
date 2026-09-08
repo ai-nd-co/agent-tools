@@ -114,6 +114,7 @@ _ALLOWED_EVENTS = frozenset(
     }
 )
 _ALLOWED_V4_COMMANDS = frozenset({"cancelBackgroundWork", "sendText", "stop"})
+_SUBSCRIPTION_DISCOVERY_TIMEOUT_SECONDS = 30.0
 _TASK_ID_OPERATIONS = frozenset(
     {
         ("zcode-task", "renameTask"),
@@ -1567,23 +1568,9 @@ class _BridgeRelayController:
                     "The client request targets a retired relay generation.",
                     "Use the latest bridge generation and retry only if the operation is safe.",
                 )
-            rpc = self.rpc
-            needs_discovery = rpc is not None and self._targets_undiscovered_id(
-                channel, method, argument
-            )
-        if needs_discovery:
-            # A phone's saved conversation can predate this bridge process (bridge restart,
-            # computer reboot). Refresh the catalog once so a real task is recognized before
-            # the request is judged out of scope; the scope check below still decides.
-            discovery_argument = {
-                key: value for key, value in argument.items() if key in _WORKSPACE_FIELDS
-            } if isinstance(argument, Mapping) else {}
-            started_at = time.monotonic()
-            try:
-                self.call(generation, "zcode-task", "listTasks", discovery_argument, timeout)
-            except BridgeError:
-                pass
-            timeout = max(0.1, timeout - (time.monotonic() - started_at))
+        started_at = time.monotonic()
+        self._ensure_target_discovered(generation, channel, method, argument, timeout)
+        timeout = max(0.1, timeout - (time.monotonic() - started_at))
         with self._lock:
             if self._fatal:
                 raise self._fatal
@@ -1697,6 +1684,11 @@ class _BridgeRelayController:
         argument: object,
         handler: Callable[[object], None],
     ) -> ChannelSubscription:
+        # A saved-conversation reconcile subscribes (onDynamicSessionEvent/onDynamicTaskEvent)
+        # before any call, so listen must rediscover an undiscovered id exactly as call does.
+        self._ensure_target_discovered(
+            generation, channel, event, argument, _SUBSCRIPTION_DISCOVERY_TIMEOUT_SECONDS
+        )
         with self._lock:
             if self._fatal:
                 raise self._fatal
@@ -1897,6 +1889,31 @@ class _BridgeRelayController:
         else:
             scoped.pop("workspaceIdentity", None)
         return scoped
+
+    def _ensure_target_discovered(
+        self, generation: int, channel: str, operation: str, argument: object, timeout: float
+    ) -> None:
+        # A phone's saved conversation can predate this bridge process (bridge restart,
+        # computer reboot): the id is real but absent from the fresh bridge's known set, so
+        # both call() and listen() would judge it out of scope before any list load warmed
+        # the catalog. Refresh the catalog once when a request targets an undiscovered id,
+        # then let the unchanged scope check decide; a genuinely foreign id is still refused.
+        with self._lock:
+            if (
+                self._fatal is not None
+                or self._reconnecting
+                or generation != self.relay_generation
+                or self.rpc is None
+                or not self._targets_undiscovered_id(channel, operation, argument)
+            ):
+                return
+        discovery_argument = {
+            key: value for key, value in argument.items() if key in _WORKSPACE_FIELDS
+        } if isinstance(argument, Mapping) else {}
+        try:
+            self.call(generation, "zcode-task", "listTasks", discovery_argument, timeout)
+        except BridgeError:
+            pass
 
     def _targets_undiscovered_id(self, channel: str, operation: str, argument: object) -> bool:
         if not isinstance(argument, Mapping):

@@ -1150,6 +1150,55 @@ def test_saved_task_unknown_to_a_fresh_bridge_is_rediscovered_before_scope_check
     assert [method for method, _ in calls] == ["getTaskSnapshot", "conversationRowsRangeV4"]
 
 
+def test_saved_subscription_unknown_to_a_fresh_bridge_is_rediscovered_before_scope_check(
+    tmp_path: Path,
+) -> None:
+    # A saved-conversation reconcile subscribes before any call; listen must rediscover too.
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    saved = {"sessionId": "saved-sess", "taskId": "saved-sess", "workspacePath": str(tmp_path)}
+    listened: list[tuple[str, str, object]] = []
+    calls: list[str] = []
+
+    class Sub:
+        def dispose(self) -> None:
+            return None
+
+    class Rpc:
+        def call(self, channel: str, method: str, argument: object, timeout: float) -> object:
+            calls.append(method)
+            return [saved] if method in ("listTasks", "listPinnedTasks") else []
+
+        def listen(self, channel: str, event: str, argument: object, handler: object) -> object:
+            listened.append((channel, event, argument))
+            return Sub()
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    sub = controller.listen(
+        1, "zcode-agent", "onDynamicSessionEvent",
+        {"sessionId": "saved-sess", "deliveryKind": "web-remote-replayable",
+         "includeSnapshot": True},
+        lambda _e: None,
+    )
+    assert sub is not None
+    assert calls == ["listTasks", "listPinnedTasks"]
+    assert listened and listened[0][1] == "onDynamicSessionEvent"
+
+    # A genuinely foreign subscription id is still refused after exactly one refresh.
+    calls.clear()
+    with pytest.raises(BridgeError) as failure:
+        controller.listen(
+            1, "zcode-agent", "onDynamicSessionEvent",
+            {"sessionId": "foreign", "deliveryKind": "web-remote-replayable",
+             "includeSnapshot": True},
+            lambda _e: None,
+        )
+    assert failure.value.code == "session_scope_mismatch"
+    assert calls == ["listTasks", "listPinnedTasks"]
+
+
 def test_conflicting_global_task_locations_fail_before_authorizing_any_target(
     tmp_path: Path,
 ) -> None:

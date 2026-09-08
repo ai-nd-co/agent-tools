@@ -1568,6 +1568,32 @@ class _BridgeRelayController:
                     "Use the latest bridge generation and retry only if the operation is safe.",
                 )
             rpc = self.rpc
+            needs_discovery = rpc is not None and self._targets_undiscovered_id(
+                channel, method, argument
+            )
+        if needs_discovery:
+            # A phone's saved conversation can predate this bridge process (bridge restart,
+            # computer reboot). Refresh the catalog once so a real task is recognized before
+            # the request is judged out of scope; the scope check below still decides.
+            discovery_argument = {
+                key: value for key, value in argument.items() if key in _WORKSPACE_FIELDS
+            } if isinstance(argument, Mapping) else {}
+            started_at = time.monotonic()
+            try:
+                self.call(generation, "zcode-task", "listTasks", discovery_argument, timeout)
+            except BridgeError:
+                pass
+            timeout = max(0.1, timeout - (time.monotonic() - started_at))
+        with self._lock:
+            if self._fatal:
+                raise self._fatal
+            if generation != self.relay_generation or self._reconnecting:
+                raise BridgeError(
+                    "relay_reconnecting",
+                    "The bridge is reconnecting to the ZCode relay.",
+                    "Wait for the next ready generation before retrying safely.",
+                )
+            rpc = self.rpc
             scoped_argument = self._scope_argument(channel, method, argument)
         if rpc is None:
             raise BridgeError(
@@ -1871,6 +1897,21 @@ class _BridgeRelayController:
         else:
             scoped.pop("workspaceIdentity", None)
         return scoped
+
+    def _targets_undiscovered_id(self, channel: str, operation: str, argument: object) -> bool:
+        if not isinstance(argument, Mapping):
+            return False
+        pair = (channel, operation)
+        if pair in _TASK_ID_OPERATIONS:
+            return argument.get("taskId") not in self._known_task_ids
+        if pair in _SESSION_ID_OPERATIONS:
+            return argument.get("sessionId") not in self._known_session_ids
+        if pair == ("zcode-agent", "sendConversationCommandV4"):
+            envelope = argument.get("envelope")
+            return isinstance(envelope, Mapping) and (
+                envelope.get("sessionId") not in self._known_session_ids
+            )
+        return False
 
     def _authorize_target_ids(
         self, channel: str, operation: str, argument: Mapping[str, object]

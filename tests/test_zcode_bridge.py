@@ -1107,6 +1107,49 @@ def test_opted_in_catalog_includes_pinned_local_tasks_without_losing_locations(
     ] == str(tmp_path / "other")
 
 
+def test_saved_task_unknown_to_a_fresh_bridge_is_rediscovered_before_scope_check(
+    tmp_path: Path,
+) -> None:
+    # A phone reconnecting after a bridge restart names a task this process never listed.
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(config.workspace)}
+    controller.relay_generation = 1
+    saved = {"taskId": "saved", "workspacePath": str(tmp_path)}
+    calls = []
+
+    class Rpc:
+        def call(self, channel: str, method: str, argument: object, timeout: float) -> object:
+            calls.append((method, dict(argument) if isinstance(argument, dict) else argument))
+            if method in ("listTasks", "listPinnedTasks"):
+                return [saved]
+            if method == "getTaskSnapshot":
+                return {"taskId": "saved", "status": "idle"}
+            if method == "conversationRowsRangeV4":
+                return {"rows": [], "hasMore": False}
+            raise AssertionError(method)
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    result = controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "saved"}, 2)
+    assert result["taskId"] == "saved"
+    assert [method for method, _ in calls[:3]] == [
+        "listTasks", "listPinnedTasks", "getTaskSnapshot",
+    ]
+    assert calls[2][1]["workspacePath"] == str(tmp_path)
+
+    # A genuinely foreign identity is still rejected after exactly one refresh.
+    calls.clear()
+    with pytest.raises(BridgeError) as failure:
+        controller.call(1, "zcode-task", "closeTask", {"taskId": "foreign"}, 2)
+    assert failure.value.code == "task_scope_mismatch"
+    assert [method for method, _ in calls] == ["listTasks", "listPinnedTasks"]
+
+    # Known identities never trigger a refresh.
+    calls.clear()
+    controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "saved"}, 2)
+    assert [method for method, _ in calls] == ["getTaskSnapshot", "conversationRowsRangeV4"]
+
+
 def test_conflicting_global_task_locations_fail_before_authorizing_any_target(
     tmp_path: Path,
 ) -> None:

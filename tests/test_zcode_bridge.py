@@ -1199,6 +1199,59 @@ def test_saved_subscription_unknown_to_a_fresh_bridge_is_rediscovered_before_sco
     assert calls == ["listTasks", "listPinnedTasks"]
 
 
+def test_malformed_target_id_is_rejected_not_crashed(tmp_path: Path) -> None:
+    # A non-string id is unhashable; the discovery predicate must not test membership on it
+    # (that raised TypeError and dropped the client). It must fall through to the scope check.
+    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    calls: list[str] = []
+
+    class Rpc:
+        def call(self, channel: str, method: str, argument: object, timeout: float) -> object:
+            calls.append(method)
+            return []
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    with pytest.raises(BridgeError) as failure:
+        controller.call(1, "zcode-task", "closeTask", {"taskId": []}, 2)
+    assert failure.value.code == "task_scope_mismatch"
+    assert calls == []  # a malformed id triggers no catalog refresh
+
+
+def test_cold_discovery_finds_a_task_in_a_permitted_alternate_workspace(tmp_path: Path) -> None:
+    # Workspace-selection mode, prepared workspace A, saved task in permitted local workspace B.
+    # Discovery must warm the GLOBAL catalog (not scope listTasks to A), so B's task is found.
+    other = tmp_path / "other"
+    other.mkdir()
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    saved_b = {"taskId": "saved-b", "workspacePath": str(other)}
+    calls: list[tuple[str, object]] = []
+
+    class Rpc:
+        def call(self, channel: str, method: str, argument: object, timeout: float) -> object:
+            calls.append((method, dict(argument) if isinstance(argument, dict) else argument))
+            if method in ("listTasks", "listPinnedTasks"):
+                return [saved_b]
+            if method == "getTaskSnapshot":
+                return {"taskId": "saved-b", "status": "idle"}
+            if method == "conversationRowsRangeV4":
+                return {"rows": [], "hasMore": False}
+            raise AssertionError(method)
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    result = controller.call(
+        1, "zcode-task", "getTaskSnapshot", {"taskId": "saved-b", "workspacePath": str(other)}, 5
+    )
+    assert result["taskId"] == "saved-b"
+    # Discovery used the unrestricted (empty) catalog, then the real request scoped to B.
+    assert calls[0][0] == "listTasks" and calls[0][1] == {}
+    assert any(m == "getTaskSnapshot" and a.get("workspacePath") == str(other) for m, a in calls)
+
+
 def test_conflicting_global_task_locations_fail_before_authorizing_any_target(
     tmp_path: Path,
 ) -> None:

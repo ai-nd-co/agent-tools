@@ -1569,8 +1569,19 @@ class _BridgeRelayController:
                     "Use the latest bridge generation and retry only if the operation is safe.",
                 )
         started_at = time.monotonic()
-        self._ensure_target_discovered(generation, channel, method, argument, timeout)
-        timeout = max(0.1, timeout - (time.monotonic() - started_at))
+        # Cap the one-shot catalog warm-up so it cannot consume the whole client budget, then
+        # charge its real cost against the remaining budget rather than replenishing it.
+        self._ensure_target_discovered(
+            generation, channel, method, argument,
+            min(timeout, _SUBSCRIPTION_DISCOVERY_TIMEOUT_SECONDS),
+        )
+        timeout = timeout - (time.monotonic() - started_at)
+        if timeout <= 0:
+            raise BridgeError(
+                "relay_operation_timeout",
+                "The bridge used its time budget warming the conversation catalog.",
+                "Retry the operation.",
+            )
         with self._lock:
             if self._fatal:
                 raise self._fatal
@@ -1907,27 +1918,35 @@ class _BridgeRelayController:
                 or not self._targets_undiscovered_id(channel, operation, argument)
             ):
                 return
-        discovery_argument = {
-            key: value for key, value in argument.items() if key in _WORKSPACE_FIELDS
-        } if isinstance(argument, Mapping) else {}
+        # Always warm the GLOBAL catalog (empty argument). In workspace-selection mode
+        # listTasks carrying workspace fields scopes to the prepared workspace and would never
+        # discover a task in a permitted ALTERNATE local workspace; the empty catalog lists and
+        # records every local workspace. The caller's own request is still workspace-scoped by
+        # the unchanged scope check afterwards, and foreign results remain unauthorized.
         try:
-            self.call(generation, "zcode-task", "listTasks", discovery_argument, timeout)
+            self.call(generation, "zcode-task", "listTasks", {}, timeout)
         except BridgeError:
             pass
 
     def _targets_undiscovered_id(self, channel: str, operation: str, argument: object) -> bool:
+        # Only a string id is a discovery candidate. A malformed (non-string, e.g. list/object)
+        # id is not hashable, so testing membership would raise; leave it to the scope check,
+        # which rejects it with a BridgeError instead of crashing the connection.
         if not isinstance(argument, Mapping):
             return False
         pair = (channel, operation)
         if pair in _TASK_ID_OPERATIONS:
-            return argument.get("taskId") not in self._known_task_ids
+            task_id = argument.get("taskId")
+            return isinstance(task_id, str) and task_id not in self._known_task_ids
         if pair in _SESSION_ID_OPERATIONS:
-            return argument.get("sessionId") not in self._known_session_ids
+            session_id = argument.get("sessionId")
+            return isinstance(session_id, str) and session_id not in self._known_session_ids
         if pair == ("zcode-agent", "sendConversationCommandV4"):
             envelope = argument.get("envelope")
-            return isinstance(envelope, Mapping) and (
-                envelope.get("sessionId") not in self._known_session_ids
-            )
+            if not isinstance(envelope, Mapping):
+                return False
+            session_id = envelope.get("sessionId")
+            return isinstance(session_id, str) and session_id not in self._known_session_ids
         return False
 
     def _authorize_target_ids(

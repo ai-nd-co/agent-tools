@@ -1219,6 +1219,28 @@ def test_malformed_target_id_is_rejected_not_crashed(tmp_path: Path) -> None:
     assert calls == []  # a malformed id triggers no catalog refresh
 
 
+def test_malformed_v4_command_type_is_rejected_not_crashed(tmp_path: Path) -> None:
+    # A non-string V4 command type is unhashable; membership-testing it must not raise TypeError
+    # and drop the client. It is rejected as a structured error.
+    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    controller._client_id = "bridge-owned-client"
+    controller._known_session_ids.add("owned-session")
+
+    class Rpc:
+        def call(self, channel: str, method: str, argument: object, timeout: float) -> object:
+            raise AssertionError("no RPC expected for a rejected command")
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    with pytest.raises(BridgeError) as failure:
+        controller._scope_argument(
+            "zcode-agent", "sendConversationCommandV4",
+            {"envelope": {"sessionId": "owned-session", "type": [], "payload": {}}},
+        )
+    assert failure.value.code == "conversation_command_not_allowed"
+
+
 def test_cold_discovery_finds_a_task_in_a_permitted_alternate_workspace(tmp_path: Path) -> None:
     # Workspace-selection mode, prepared workspace A, saved task in permitted local workspace B.
     # Discovery must warm the GLOBAL catalog (not scope listTasks to A), so B's task is found.

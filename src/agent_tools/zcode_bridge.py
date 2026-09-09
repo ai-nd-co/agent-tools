@@ -1812,7 +1812,10 @@ class _BridgeRelayController:
                     "The V4 conversation command envelope is invalid.",
                     "Send only the documented bounded V4 command fields.",
                 )
-            if envelope.get("type") not in _ALLOWED_V4_COMMANDS:
+            command_type = envelope.get("type")
+            if not isinstance(command_type, str) or command_type not in _ALLOWED_V4_COMMANDS:
+                # A non-string type is unhashable; membership-testing it would raise TypeError
+                # and drop the client, so reject it as a structured error instead.
                 raise BridgeError(
                     "conversation_command_not_allowed",
                     "The V4 conversation command is not exposed by this bridge.",

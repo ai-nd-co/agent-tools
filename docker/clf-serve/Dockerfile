@@ -13,6 +13,10 @@
 
 FROM python:3.12-slim
 
+# Links the GHCR package to this repository, so the workflow's GITHUB_TOKEN may create and push it.
+LABEL org.opencontainers.image.source=https://github.com/ai-nd-co/agent-tools \
+      org.opencontainers.image.description="Prosell sell-check classifier service runtime (CPU, dependencies only)"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \

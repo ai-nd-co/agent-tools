@@ -1,0 +1,90 @@
+# Build, smoke and publish the vllm-llmcompressor container (docker/vllm-llmcompressor/Dockerfile) to GHCR.
+#
+# Delivery follows the org's usual contract: the office cluster pulls this image by DIGEST, and its use is a PR in
+# k3s-gpu-cluster (Prosell's serving-speed screening Job) that pins the digest this run prints. Feature branches publish
+# too, tagged by commit, so a cluster PR can pin an image before the package merge.
+#
+# GitHub-hosted runner on purpose: this is a public repository and the image needs no cluster access to build; keeping
+# it off arc-runner keeps untrusted code out of the cluster network. The base is large (vLLM with CUDA), so the runner's
+# preinstalled toolchains this build never uses are removed first to make disk room.
+name: vllm-llmcompressor image
+
+on:
+  push:
+    branches: ['main', 'feat/**']
+    paths:
+      - 'docker/vllm-llmcompressor/**'
+      - '.github/workflows/vllm-llmcompressor-image.yml'
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/ai-nd-co/agent-tools-vllm-llmcompressor
+
+concurrency:
+  group: vllm-llmcompressor-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          docker system prune -af >/dev/null
+          df -h /
+
+      # The Dockerfile itself fails on a missing dependency (uv pip check) or a failed import.
+      - name: Build
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_SHA::12}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          docker build -f docker/vllm-llmcompressor/Dockerfile -t "$IMAGE:$tag" .
+
+      # No GPU on the runner: the smoke proves the packages, not CUDA. With no network, the quantization entry points and
+      # vLLM's CLI must import, and the pinned versions must be the ones installed.
+      - name: Smoke
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --entrypoint python3 "$IMAGE:$TAG" -c "
+          import importlib.metadata as m
+          want = {'llmcompressor': '0.15.0', 'compressed-tensors': '0.20.1', 'transformers': '5.21.0', 'vllm': '0.35.0'}
+          got = {k: m.version(k) for k in want}
+          assert got == want, got
+          from llmcompressor import oneshot
+          from llmcompressor.modifiers.quantization import GPTQModifier
+          import vllm.entrypoints.openai.api_server
+          print('ok', got)"
+          docker run --rm --network none --entrypoint vllm "$IMAGE:$TAG" --version
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$TAG"
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            docker tag "$IMAGE:$TAG" "$IMAGE:main"
+            docker push "$IMAGE:main"
+          fi
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+          {
+            echo "## vllm-llmcompressor image"
+            echo
+            echo "Pin this in k3s-gpu-cluster (Prosell's serving-speed screening Job):"
+            echo
+            echo '```'
+            echo "$digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$digest"

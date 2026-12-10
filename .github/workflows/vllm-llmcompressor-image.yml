@@ -5,8 +5,11 @@
 # too, tagged by commit, so a cluster PR can pin an image before the package merge.
 #
 # GitHub-hosted runner on purpose: this is a public repository and the image needs no cluster access to build; keeping
-# it off arc-runner keeps untrusted code out of the cluster network. The base is large (vLLM with CUDA), so the runner's
-# preinstalled toolchains this build never uses are removed first to make disk room.
+# it off arc-runner keeps untrusted code out of the cluster network. The base is large (vLLM with CUDA: about 10 GB
+# compressed, about 30 GB unpacked), so the runner's preinstalled toolchains this build never uses are removed first and
+# the build stops early with a clear error if Docker's filesystem still has less than 40 GB free.
+# GHCR makes a new package private: after the first push, set ghcr.io/ai-nd-co/agent-tools-vllm-llmcompressor to public
+# (as the other agent-tools images) or give the cluster Job a pull secret.
 name: vllm-llmcompressor image
 
 on:
@@ -32,15 +35,19 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Free disk space
         run: |
           set -euo pipefail
           df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup /usr/local/lib/node_modules
+          sudo swapoff -a && sudo rm -f /mnt/swapfile /swapfile || true
           docker system prune -af >/dev/null
-          df -h /
+          df -h / /var/lib/docker
+          free_gb=$(df -BG --output=avail /var/lib/docker | tail -1 | tr -dc 0-9)
+          [ "$free_gb" -ge 40 ] || { echo "::error::only ${free_gb} GB free for Docker; the vLLM base needs about 30 GB unpacked plus the build"; exit 1; }
 
       # The Dockerfile itself fails on a missing dependency (uv pip check) or a failed import.
       - name: Build
@@ -51,7 +58,8 @@ jobs:
           docker build -f docker/vllm-llmcompressor/Dockerfile -t "$IMAGE:$tag" .
 
       # No GPU on the runner: the smoke proves the packages, not CUDA. With no network, the quantization entry points and
-      # vLLM's CLI must import, and the pinned versions must be the ones installed.
+      # vLLM's OpenAI server module must import, and the pinned versions must be the ones installed. (`vllm --version`
+      # builds the serving config and needs a device, so it is not run here.)
       - name: Smoke
         run: |
           set -euo pipefail
@@ -64,7 +72,6 @@ jobs:
           from llmcompressor.modifiers.quantization import GPTQModifier
           import vllm.entrypoints.openai.api_server
           print('ok', got)"
-          docker run --rm --network none --entrypoint vllm "$IMAGE:$TAG" --version
 
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin

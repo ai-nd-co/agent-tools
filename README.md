@@ -155,7 +155,7 @@ echo "Turn this note into natural spoken narration." | agent-tools ttsify --outp
 
 `tts` and `ttsify` synthesize on the office speech cluster when its key is present, and locally
 otherwise. The key is the one claude-tools already keeps in `~/.config/claude-tools/secrets.json`
-(`speech.apiKey`, with `speech.baseUrl` defaulting to `https://speech.k8s.tele-agent.site/v1`), or
+(`speech.apiKey`, with `speech.baseUrl` defaulting to `https://speech.k8s.ai-nd.co/v1`), or
 `SPEECH_API_KEY` / `SPEECH_BASE_URL` in the environment. Nothing else is needed: a machine with the
 key never loads a local model it does not use.
 

@@ -72,6 +72,16 @@ jobs:
           from llmcompressor.modifiers.quantization import GPTQModifier
           import vllm.entrypoints.openai.api_server
           print('ok', got)"
+          # non-root (office-k3s): the image's user is UID 2000, never 0, and it can write HOME and the default caches
+          uid=$(docker run --rm --network none --entrypoint id "$IMAGE:$TAG" -u)
+          [ "$uid" = 2000 ] || { echo "::error::the image runs as UID $uid, expected 2000 (non-root)"; exit 1; }
+          docker run --rm --network none --entrypoint python3 "$IMAGE:$TAG" -c "
+          import os, pathlib
+          home = pathlib.Path(os.environ['HOME'])
+          assert os.getuid() == 2000 and str(home) == '/home/vllm', (os.getuid(), home)
+          for d in (home / '.cache' / 'huggingface', home / '.cache' / 'vllm', home / '.triton'):
+              d.mkdir(parents=True, exist_ok=True); (d / 'probe').write_text('ok')
+          print('writable', home)"
 
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
@@ -80,7 +90,8 @@ jobs:
         run: |
           set -euo pipefail
           docker push "$IMAGE:$TAG"
-          if [ "$GITHUB_REF_NAME" = main ]; then
+          # :main only from the main branch (a dispatch can run on a tag named main)
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
             docker tag "$IMAGE:$TAG" "$IMAGE:main"
             docker push "$IMAGE:main"
           fi

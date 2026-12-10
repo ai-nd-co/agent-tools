@@ -31,4 +31,12 @@ from llmcompressor.modifiers.awq import AWQModifier; \
 print('vllm', vllm.__version__, 'llmcompressor', llmcompressor.__version__, 'transformers', transformers.__version__)"; \
     rm -f /tmp/requirements.lock /tmp/check-before.txt /tmp/check-after.txt
 
+# Non-root (office-k3s's audit): the base's own `vllm` user, UID 2000 / GID 0, created in vllm-runtime-base with a group-0-writable
+# /home/vllm, the same user vLLM's vllm-openai-nonroot target uses (UID 1000 is Ubuntu 24.04's `ubuntu`). HOME and the
+# library caches (HF_HOME, VLLM_CACHE_ROOT, triton, torch inductor) resolve under it. A cluster Job runs this UID with a
+# read-only root filesystem and points HOME / the caches at its own emptyDirs.
+ENV HOME=/home/vllm
+USER 2000:0
+WORKDIR /home/vllm
+
 ENTRYPOINT ["vllm", "serve"]

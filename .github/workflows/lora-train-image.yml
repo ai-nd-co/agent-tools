@@ -1,0 +1,105 @@
+# Build, smoke and publish the lora-train container (docker/lora-train/Dockerfile) to GHCR: the Prosell LoRA training
+# image with a C compiler, so Liger kernels and torch.compile can run in the k3s-gpu-cluster training / bench Jobs with
+# nothing installed at run time.
+#
+# Delivery as the org's other images: the office cluster pulls this image by DIGEST, and its use is a PR in
+# k3s-gpu-cluster that pins the digest this run prints. Feature branches publish too, tagged by commit, so a cluster PR
+# can pin an image before the package merge.
+#
+# GitHub-hosted runner on purpose (public repository, no cluster access needed). The base is ~2.6 GB compressed and the
+# baked Python stack ~5 GB (torch and its CUDA wheels), so unused runner toolchains are removed first and the build stops
+# early if Docker has less than 25 GB free.
+# GHCR makes a new package private: after the first push, set ghcr.io/ai-nd-co/agent-tools-lora-train to public (as the
+# other agent-tools images) or give the cluster Job a pull secret.
+name: lora-train image
+
+on:
+  push:
+    branches: ['main', 'feat/**']
+    paths:
+      - 'docker/lora-train/**'
+      - '.github/workflows/lora-train-image.yml'
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/ai-nd-co/agent-tools-lora-train
+
+concurrency:
+  group: lora-train-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost \
+            /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup /usr/local/lib/node_modules
+          docker system prune -af >/dev/null
+          df -h / /var/lib/docker
+          free_gb=$(df -BG --output=avail /var/lib/docker | tail -1 | tr -dc 0-9)
+          [ "$free_gb" -ge 25 ] || { echo "::error::only ${free_gb} GB free for Docker; the build needs about 20 GB"; exit 1; }
+
+      # The Dockerfile itself fails on a hash mismatch, a missing compiler or header, or a failed import.
+      - name: Build
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_SHA::12}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          docker build -f docker/lora-train/Dockerfile -t "$IMAGE:$tag" .
+
+      # No GPU on the runner: the smoke proves the stack and the compiler, not CUDA. With no network and as the Job's uid
+      # (65532, read-only root): the pinned versions are installed, gcc builds a Python 3.12 extension that python3
+      # imports (what Triton does for its launchers), and Triton finds that compiler.
+      - name: Smoke
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --user 65532:65532 --read-only --tmpfs /tmp -e HOME=/tmp -e LD_LIBRARY_PATH= \
+            --entrypoint /bin/sh "$IMAGE:$TAG" -c '
+          set -eu
+          python3 -c "
+          import importlib.metadata as m
+          want = {\"torch\": \"2.9.1+cu128\", \"transformers\": \"4.57.6\", \"peft\": \"0.18.1\", \"triton\": \"3.5.1\", \"liger-kernel\": \"0.6.4\", \"accelerate\": \"1.12.0\"}
+          got = {k: m.version(k) for k in want}
+          assert got == want, got
+          import torch, transformers, peft, liger_kernel
+          from liger_kernel.transformers import apply_liger_kernel_to_gemma3_text
+          print(\"ok\", got)"
+          cd /tmp
+          printf "%s\n" "#include <Python.h>" "static struct PyModuleDef D = {PyModuleDef_HEAD_INIT, \"stub\", 0, -1, 0};" \
+            "PyMODINIT_FUNC PyInit_stub(void) { return PyModule_Create(&D); }" > stub.c
+          gcc stub.c -O2 -shared -fPIC -I/usr/include/python3.12 -o stub.so
+          python3 -c "import sys; sys.path.insert(0, \"/tmp\"); import stub; print(\"python extension built and imported\")"
+          python3 -c "import shutil; cc = shutil.which(\"gcc\") or shutil.which(\"cc\"); assert cc, \"no C compiler on PATH\"; print(\"cc\", cc)"
+          '
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$TAG"
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            docker tag "$IMAGE:$TAG" "$IMAGE:main"
+            docker push "$IMAGE:main"
+          fi
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+          {
+            echo "## lora-train image"
+            echo
+            echo "Pin this in k3s-gpu-cluster (the Prosell LoRA training / bench Job):"
+            echo
+            echo '```'
+            echo "$digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$digest"

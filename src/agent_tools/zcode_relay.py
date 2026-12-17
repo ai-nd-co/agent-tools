@@ -4,6 +4,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import importlib
 import json
 import os
@@ -25,6 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAX_PHYSICAL_FRAME_BYTES = 1024 * 1024
@@ -147,8 +149,8 @@ def _open_sealed(iv: bytes, tag: bytes, ciphertext: bytes, key: bytes) -> str:
     try:
         plain = AESGCM(key).decrypt(iv, ciphertext + tag, None)
         return plain.decode("utf-8")
-    except (ValueError, UnicodeError) as exc:
-        raise ZCodeRelayError("credential_decrypt_failed") from exc
+    except (InvalidTag, ValueError, UnicodeError):
+        raise ZCodeRelayError("credential_decrypt_failed") from None
 
 
 def _stable_json_file(path: Path, maximum_bytes: int) -> object:
@@ -1388,7 +1390,7 @@ class WebSocketConnection:
         try:
             self._send_raw(8, struct.pack("!H", code))
             self._transport.shutdown(socket.SHUT_RDWR)
-        except OSError:
+        except (OSError, ZCodeRelayError):
             pass
         finally:
             self._transport.close()
@@ -1542,6 +1544,14 @@ class RelayTerminal:
     def wait_failed(self, timeout_seconds: float) -> bool:
         return self._failure_event.wait(timeout_seconds)
 
+    def fail(self, error: ZCodeRelayError) -> None:
+        """Fail this connection from outside the receiver; the first failure wins."""
+        if not self._failure_event.is_set():
+            self._failure = error
+            self._failure_event.set()
+        if self._connection:
+            self._connection.close()
+
     def close(self) -> None:
         self._closed_intentionally = True
         if self._connection:
@@ -1556,10 +1566,10 @@ class RelayTerminal:
             raise RelayClosedError("relay_not_connected")
         try:
             self._connection.send_json(value)
-        except OSError as error:
+        except (OSError, RelayClosedError):
             self._failure = RelayClosedError("relay_io_error")
             self._failure_event.set()
-            raise self._failure from error
+            raise self._failure from None
 
     def _receive_loop(self) -> None:
         try:
@@ -1599,6 +1609,11 @@ _RELAY_V2_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _CREDENTIAL_KEY_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 # @napi-rs/keyring on Windows: generic credential "<account>.<service>", UTF-16 secret.
 _CREDENTIAL_KEY_SERVICE = "ZCode Credential Encryption"
+# Desktop's own login providers (qn in its credential chunk).
+_LOGIN_PROVIDERS = frozenset({"zai", "zai_cn", "bigmodel"})
+# Desktop queries pair status every ~5 s and gives up after 15 s without an answer; the bridge
+# heartbeat runs every 10 s, so allow two missed answers.
+RELAY_V2_ACK_TIMEOUT_SECONDS = 30.0
 _RELAY_V2_ERRORS = {
     "AUTH_FAILED": "relay_auth_failed",
     "WRONG_PARAM": "relay_schema_drift",
@@ -1612,6 +1627,7 @@ class RelayV2Login:
     device_sid: str
     device_mid: str
     endpoint_origin: str
+    user_id: str
     jwt: str = field(repr=False)
 
 
@@ -1689,9 +1705,9 @@ def load_relay_v2_login(
         for value in (device_sid, user_id, device_mid)
     ):
         raise ZCodeRelayError("relay_pair_incomplete")
-    if origin not in RELAY_V2_ORIGINS:
+    if not isinstance(origin, str) or origin not in RELAY_V2_ORIGINS:
         raise ZCodeRelayError("relay_origin_unsupported")
-    assert isinstance(device_sid, str) and isinstance(origin, str)
+    assert isinstance(device_sid, str) and isinstance(user_id, str)
     assert isinstance(device_mid, str)
 
     def read(key: str) -> str:
@@ -1704,7 +1720,7 @@ def load_relay_v2_login(
 
     # Desktop's getLogin: the active provider's user must own the device record.
     provider = read("oauth:active_provider")
-    if not re.fullmatch(r"[a-z0-9_-]{1,64}", provider):
+    if provider not in _LOGIN_PROVIDERS:
         raise ZCodeRelayError("relay_login_missing")
     try:
         user_info = json.loads(read(f"oauth:{provider}:user_info"))
@@ -1722,7 +1738,7 @@ def load_relay_v2_login(
     jwt = read("zcodejwttoken")
     if not 0 < len(jwt) <= 8192 or not re.fullmatch(r"[\x21-\x7e]+", jwt):
         raise ZCodeRelayError("relay_login_missing")
-    return RelayV2Login(device_sid, device_mid, origin, jwt)
+    return RelayV2Login(device_sid, device_mid, origin, user_id, jwt)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1744,18 +1760,27 @@ def request_relay_v2_token(origin: str, jwt: str, timeout_seconds: float = 15.0)
         with opener.open(request, timeout=timeout_seconds) as response:
             raw = response.read(64 * 1024 + 1)
     except urllib.error.HTTPError as exc:
+        status = exc.code
         exc.close()
-        if exc.code == 401:
+        if status == 401:
             raise ZCodeRelayError("relay_login_rejected") from None
-        kind = "retryable" if exc.code in {408, 429} or exc.code >= 500 else "rejected"
-        raise ZCodeRelayError(f"relay_token_{kind}_{exc.code}") from None
-    except (OSError, ValueError) as exc:
-        raise RelayClosedError("relay_token_io_error") from exc
+        kind = "retryable" if status in {408, 429} or status >= 500 else "rejected"
+        raise ZCodeRelayError(f"relay_token_{kind}_{status}") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        # No chaining: an HTTP parse error can carry upstream text.
+        raise RelayClosedError("relay_token_io_error") from None
     body = _strict_json_object(raw, "relay_token_schema_drift") if len(raw) <= 64 * 1024 else {}
     data = body.get("data")
     token = data.get("token") if isinstance(data, dict) else None
-    if body.get("code") != 0 or not isinstance(token, str) or not _RELAY_V2_TOKEN_RE.fullmatch(
-        token
+    expires = data.get("expires_in") if isinstance(data, dict) else None
+    if (
+        type(body.get("code")) is not int
+        or body["code"] != 0
+        or not isinstance(body.get("msg"), str)
+        or not isinstance(token, str)
+        or not _RELAY_V2_TOKEN_RE.fullmatch(token)
+        or type(expires) is not int
+        or expires <= 0
     ):
         raise ZCodeRelayError("relay_token_schema_drift")
     return token
@@ -1771,6 +1796,7 @@ class RelayTerminalV2(RelayTerminal):
         load_login: Callable[[], RelayV2Login] = load_relay_v2_login,
         request_token: Callable[[str, str], str] = request_relay_v2_token,
         ws_url: Callable[[str], str] | None = None,
+        ack_timeout_seconds: float = RELAY_V2_ACK_TIMEOUT_SECONDS,
     ) -> None:
         super().__init__(RelayIdentity("", "", ""), url="", name=name)
         self._load_login = load_login
@@ -1778,9 +1804,15 @@ class RelayTerminalV2(RelayTerminal):
         self._ws_url = ws_url or (
             lambda origin: "wss://" + origin.removeprefix("https://") + "/api/v1/remote/ws2"
         )
+        self._ack_timeout = ack_timeout_seconds
+        self._last_ack = time.monotonic()
+        self.login_identity: tuple[str, ...] = ()
 
     def connect(self, timeout_seconds: float = 30.0) -> None:
         login = self._load_login()
+        self.login_identity = (
+            login.endpoint_origin, login.user_id, login.device_sid, login.device_mid
+        )
         token = self._request_token(login.endpoint_origin, login.jwt)
         url = self._ws_url(login.endpoint_origin) + "?" + urllib.parse.urlencode(
             {"token": token, "mid": login.device_mid}
@@ -1789,21 +1821,16 @@ class RelayTerminalV2(RelayTerminal):
         connection = WebSocketConnection.connect(url, timeout_seconds=timeout_seconds)
         self._connection = connection
         # The relay pings; WebSocketConnection.receive answers them without returning, so a
-        # socket timeout alone cannot bound the handshake.
+        # socket timeout alone cannot bound the handshake. The timer closes the socket instead.
         expired = threading.Event()
+        settled = threading.Event()
 
         def expire() -> None:
             expired.set()
             connection.close()
 
-        timer = threading.Timer(timeout_seconds, expire)
-        timer.daemon = True
-        timer.start()
-        matched = threading.Event()
-        poller: threading.Thread | None = None
-
         def poll() -> None:
-            while not matched.wait(2.0):
+            while not settled.wait(2.0):
                 try:
                     connection.send_json(
                         {"type": "pair_status_query", "client_ts": int(time.time())}
@@ -1811,6 +1838,10 @@ class RelayTerminalV2(RelayTerminal):
                 except (OSError, ZCodeRelayError):
                     return
 
+        timer = threading.Timer(timeout_seconds, expire)
+        timer.daemon = True
+        timer.start()
+        poller: threading.Thread | None = None
         try:
             connection.send_json(
                 {
@@ -1851,12 +1882,20 @@ class RelayTerminalV2(RelayTerminal):
                 if poller is None:
                     poller = threading.Thread(target=poll, daemon=True)
                     poller.start()
+            timer.cancel()
+            settled.set()
+            if poller is not None:
+                poller.join(timeout=5.0)
+            if expired.is_set():
+                # The timer fired as the match arrived; the socket is already closed.
+                raise ZCodeRelayError("relay_auth_timeout")
         except BaseException:
             connection.close()
             raise
         finally:
             timer.cancel()
-            matched.set()
+            settled.set()
+        self._last_ack = time.monotonic()
         self._receiver = threading.Thread(target=self._receive_loop, daemon=True)
         self._receiver.start()
 
@@ -1864,9 +1903,14 @@ class RelayTerminalV2(RelayTerminal):
         self._send_json({"type": "data", "payload": dict(payload), "client_ts": int(time.time())})
 
     def heartbeat(self) -> None:
+        if time.monotonic() - self._last_ack > self._ack_timeout:
+            # The relay can keep WebSocket pings alive while its application stops answering.
+            self.fail(RelayClosedError("relay_heartbeat_timeout"))
+            raise RelayClosedError("relay_heartbeat_timeout")
         self._send_json({"type": "pair_status_query", "client_ts": int(time.time())})
 
     def _receive_loop(self) -> None:
+        error: ZCodeRelayError
         try:
             assert self._connection is not None
             while True:
@@ -1881,16 +1925,24 @@ class RelayTerminalV2(RelayTerminal):
                 elif kind == "error":
                     raise _relay_v2_error(message)
                 elif kind == "pair_status_ack":
-                    if message.get("pair_status") != "matched":
+                    status = message.get("pair_status")
+                    if status == "waiting":
                         raise RelayClosedError("relay_desktop_offline")
+                    if status != "matched":
+                        raise ZCodeRelayError("relay_schema_drift")
+                    self._last_ack = time.monotonic()
                 else:
                     raise ZCodeRelayError("relay_schema_drift")
-        except (ZCodeRelayError, OSError) as exc:
-            if not self._closed_intentionally:
-                self._failure = (
-                    exc if isinstance(exc, ZCodeRelayError) else RelayClosedError("relay_io_error")
-                )
-                self._failure_event.set()
+        except ZCodeRelayError as exc:
+            error = exc
+        except OSError:
+            error = RelayClosedError("relay_io_error")
+        except Exception:
+            # A payload handler bug must still end this generation visibly.
+            error = RelayClosedError("relay_receiver_failed")
+        if not self._closed_intentionally and not self._failure_event.is_set():
+            self._failure = error
+            self._failure_event.set()
 
 
 def _relay_v2_error(message: Mapping[str, object]) -> ZCodeRelayError:
@@ -1988,10 +2040,13 @@ class RelayOpClient:
         self.terminal.send_payload(
             {"zcode_type": zcode_type, "requestId": request_id, **(dict(fields) if fields else {})}
         )
-        if not pending.event.wait(timeout_seconds):
-            with self._lock:
-                self._pending.pop(request_id, None)
-            raise ZCodeRelayError("relay_operation_timeout")
+        deadline = time.monotonic() + timeout_seconds
+        while not pending.event.wait(min(0.25, max(0.0, deadline - time.monotonic()))):
+            # A failed terminal (for example KICKED) answers no request: report why at once.
+            if self.terminal.failed or time.monotonic() >= deadline:
+                with self._lock:
+                    self._pending.pop(request_id, None)
+                raise self.terminal.failure or ZCodeRelayError("relay_operation_timeout")
         if pending.error:
             raise pending.error
         if not isinstance(pending.result, dict):

@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -20,6 +20,7 @@ import agent_tools.zcode_relay as relay
 from agent_tools.zcode_relay import (
     RelayClosedError,
     RelayConflictError,
+    RelayFrameIdentity,
     RelayTerminalV2,
     RelayV2Login,
     WebSocketConnection,
@@ -92,7 +93,9 @@ class FakeWs2Server:
 
 def _terminal(server: FakeWs2Server, **kwargs: object) -> RelayTerminalV2:
     return RelayTerminalV2(
-        load_login=lambda: RelayV2Login(DEVICE_SID, MID, "https://zcode.z.ai", "jwt-fixture"),
+        load_login=lambda: RelayV2Login(
+            DEVICE_SID, MID, "https://zcode.z.ai", "user-fixture", "jwt-fixture"
+        ),
         request_token=lambda origin, jwt: TOKEN,
         ws_url=lambda _origin: server.url,
         **kwargs,  # type: ignore[arg-type]
@@ -463,6 +466,10 @@ def test_token_request_uses_the_desktop_jwt_as_terminal(token_server: str) -> No
         (200, b'{"code": 1001, "msg": "no"}', "relay_token_schema_drift"),
         (200, b'{"code": 0, "msg": "ok", "data": {"token": "short"}}', "relay_token_schema_drift"),
         (200, b"not json", "relay_token_schema_drift"),
+        (200, b'{"code": false, "msg": "ok", "data": {"token": "AAAAAAAAAAAAAAAAAAAAAw",'
+              b' "expires_in": 60}}', "relay_token_schema_drift"),
+        (200, b'{"code": 0, "msg": "ok", "data": {"token": "AAAAAAAAAAAAAAAAAAAAAw"}}',
+         "relay_token_schema_drift"),
     ],
 )
 def test_token_request_failures_never_echo_upstream_text(
@@ -505,7 +512,7 @@ def test_bridge_uses_relay_v2_for_zcode_4(
         def set_payload_handler(self, _handler: object) -> None:
             return None
 
-        def connect(self) -> None:
+        def connect(self, _timeout: float) -> None:
             raise Reached
 
         def close(self) -> None:
@@ -538,3 +545,351 @@ def test_bridge_keeps_relay_v1_for_zcode_3(
 
     with pytest.raises(ZCodeRelayError, match="relay_pair_migrated"):
         bridge._BridgeRelayController(config).start()
+
+
+# Controller against a fake Desktop: Desktop 4.x opens a fresh acknowledged protocol for every
+# workspace-bridge-open and keeps a pending invalidation for a previous terminal's bridge.
+
+
+class FakeDesktop:
+    """Desktop's side of the relay for every terminal the controller creates."""
+
+    def __init__(self, workspace: Path) -> None:
+        self.workspace = workspace
+        self.bridges: list[relay.AcknowledgedRelayProtocol] = []
+        self.calls: list[str] = []
+        self.terminals: list[FakeDesktopTerminal] = []
+        self.pending_invalidation: dict[str, object] | None = None
+        self.login_identity: tuple[str, ...] = ("https://zcode.z.ai", "user", DEVICE_SID, MID)
+
+    def terminal(self) -> FakeDesktopTerminal:
+        terminal = FakeDesktopTerminal(self)
+        self.terminals.append(terminal)
+        return terminal
+
+
+class FakeDesktopTerminal:
+    def __init__(self, desktop: FakeDesktop) -> None:
+        self.desktop = desktop
+        self.login_identity = desktop.login_identity
+        self.handler: Callable[[object], None] | None = None
+        self.failure: ZCodeRelayError | None = None
+        self.closed = False
+        self._failed = threading.Event()
+        self._queue: list[object] = []
+        self._ready = threading.Condition()
+        self._worker = threading.Thread(target=self._deliver, daemon=True)
+        self._worker.start()
+        self.protocol: relay.AcknowledgedRelayProtocol | None = None
+
+    # RelayTerminal interface
+    @property
+    def failed(self) -> bool:
+        return self._failed.is_set()
+
+    def set_payload_handler(self, handler: Callable[[object], None]) -> None:
+        self.handler = handler
+
+    def connect(self, timeout_seconds: float = 30.0) -> None:
+        if self.desktop.pending_invalidation is not None:
+            self._push(self.desktop.pending_invalidation)
+            self.desktop.pending_invalidation = None
+
+    def wait_failed(self, timeout_seconds: float) -> bool:
+        return self._failed.wait(timeout_seconds)
+
+    def fail(self, error: ZCodeRelayError) -> None:
+        if not self._failed.is_set():
+            self.failure = error
+            self._failed.set()
+
+    def heartbeat(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    def send_payload(self, payload: Mapping[str, object]) -> None:
+        if self.closed or self.failed:
+            raise RelayClosedError("relay_io_error")
+        kind = payload.get("zcode_type")
+        if kind == "bootstrap-request":
+            self._push({
+                "zcode_type": "bootstrap-response", "requestId": payload["requestId"],
+                "success": True,
+                "result": {"workspaces": [{"kind": "local", "label": "w",
+                                           "workspacePath": str(self.desktop.workspace)}]},
+            })
+        elif kind == "workspace-bridge-open":
+            identity = RelayFrameIdentity(
+                str(payload["bridgeSessionId"]), int(payload["bridgeGeneration"]),  # type: ignore[call-overload]
+                str(payload["recoveryId"]),
+            )
+            # A fresh protocol, sequences from 1, as Desktop does for a new generation.
+            protocol = relay.AcknowledgedRelayProtocol(identity, self._push)
+            protocol.on_message(lambda data, p=protocol: self._answer(p, data))
+            self.protocol = protocol
+            self.desktop.bridges.append(protocol)
+            self._push({
+                "zcode_type": "workspace-bridge-ready", "requestId": payload["requestId"],
+                **identity.to_wire(),
+                "bridge": {"kind": "local", "workspacePath": str(self.desktop.workspace),
+                           "workspaceKey": str(self.desktop.workspace), **identity.to_wire()},
+            })
+            protocol.send(relay.encode_message([200]))
+        elif kind in {"rpc-frame", "rpc-frame-ack"}:
+            assert self.protocol is not None
+            if not self.protocol.accept(dict(payload)):
+                raise AssertionError("Desktop rejected a frame")
+
+    def _answer(self, protocol: relay.AcknowledgedRelayProtocol, data: bytes) -> None:
+        header, arguments = relay.decode_message(data)
+        assert isinstance(header, list) and header[0] == 100
+        method = str(header[3])
+        self.desktop.calls.append(method)
+        result: object = {}
+        if method == "helloConversationV4":
+            result = {"protocolVersion": 3, "clientMode": "web-remote-replayable",
+                      "deliveryProfile": "replayable"}
+        elif method == "listTasks":
+            result = []
+        protocol.send(relay.encode_message([201, header[1]], result))
+
+    def _push(self, payload: object) -> None:
+        with self._ready:
+            self._queue.append(payload)
+            self._ready.notify()
+
+    def _deliver(self) -> None:
+        while True:
+            with self._ready:
+                while not self._queue:
+                    self._ready.wait()
+                payload = self._queue.pop(0)
+            if self.handler is not None and not self.closed:
+                self.handler(payload)
+
+
+def _v2_controller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, desktop: FakeDesktop
+) -> bridge._BridgeRelayController:
+    from test_zcode_bridge import _config, _free_port
+
+    config = _config(tmp_path, _free_port())
+    config = bridge.BridgeConfig(
+        **{**config.__dict__, "zcode_version": "0.18.0", "workspace": tmp_path.resolve()}
+    )
+    monkeypatch.setattr(bridge, "RelayTerminalV2", desktop.terminal)
+    return bridge._BridgeRelayController(config)
+
+
+def test_controller_reconnect_opens_a_fresh_bridge_after_traffic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    generations: list[int] = []
+    controller.add_generation_handler(generations.append)
+    controller.start()
+    try:
+        # Advance both sequence directions before the relay drops.
+        for _ in range(3):
+            controller.call(controller.relay_generation, "zcode-task", "listTasks", {}, 5.0)
+        first = controller.bridge_identity
+        desktop.terminals[-1].fail(RelayClosedError("relay_io_error"))
+        controller.monitor(1.0)
+
+        assert controller.fatal is None
+        assert controller.relay_generation == 2 and generations == [1, 2]
+        assert controller.bridge_identity != first
+        assert controller.call(2, "zcode-task", "listTasks", {}, 5.0) == []
+        assert len(desktop.bridges) == 2
+        assert desktop.terminals[0].closed
+        assert desktop.calls.count("initializeConversationV4") == 2
+    finally:
+        controller.close()
+
+
+def test_previous_bridge_invalidation_does_not_kill_the_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    desktop.pending_invalidation = {
+        "zcode_type": "bridge-degraded", "bridgeSessionId": "agenttools-previous",
+        "bridgeGeneration": 1, "recoveryId": "agenttools-previous-recovery",
+        "reason": "terminal-owner-ended",
+    }
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    controller.start()
+    try:
+        assert controller.fatal is None
+        assert controller.last_code == "ready"
+    finally:
+        controller.close()
+
+
+def test_desktop_stopping_remote_control_is_a_reconnect_not_a_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    controller.start()
+    try:
+        terminal = desktop.terminals[-1]
+        terminal._push({"zcode_type": "app-error", "reason": "desktop-disconnected",
+                        "error": "fixture"})
+        assert terminal.wait_failed(5.0)
+        assert terminal.failure is not None and terminal.failure.code == "relay_desktop_offline"
+        assert controller.fatal is None
+    finally:
+        controller.close()
+
+
+def test_reconnect_to_another_account_or_device_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    controller.start()
+    try:
+        desktop.login_identity = ("https://zcode.z.ai", "someone-else", DEVICE_SID, MID)
+        desktop.terminals[-1].fail(RelayClosedError("relay_io_error"))
+        controller.monitor(1.0)
+        assert controller.fatal is not None
+        assert controller.fatal.code == "relay_identity_changed"
+    finally:
+        controller.close()
+
+
+def test_startup_retries_while_desktop_restores_remote_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    attempts: list[int] = []
+    real = desktop.terminal
+
+    def flaky() -> FakeDesktopTerminal:
+        terminal = real()
+        attempts.append(1)
+        if len(attempts) < 3:
+            def offline(timeout_seconds: float = 30.0) -> None:
+                raise RelayClosedError("relay_desktop_offline")
+            terminal.connect = offline  # type: ignore[method-assign]
+        return terminal
+
+    monkeypatch.setattr(bridge, "RelayTerminalV2", flaky)
+    monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
+    controller.start()
+    try:
+        assert len(attempts) == 3 and controller.last_code == "ready"
+    finally:
+        controller.close()
+
+
+def test_startup_does_not_retry_a_credential_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    attempts: list[int] = []
+
+    def locked() -> FakeDesktopTerminal:
+        terminal = FakeDesktopTerminal(desktop)
+        attempts.append(1)
+
+        def unavailable(timeout_seconds: float = 30.0) -> None:
+            raise ZCodeRelayError("credential_key_unavailable")
+        terminal.connect = unavailable  # type: ignore[method-assign]
+        return terminal
+
+    monkeypatch.setattr(bridge, "RelayTerminalV2", locked)
+    with pytest.raises(ZCodeRelayError, match="credential_key_unavailable"):
+        controller.start()
+    assert attempts == [1]
+
+
+def test_kicked_during_an_operation_is_reported_at_once(
+    tmp_path: Path,
+) -> None:
+    desktop = FakeDesktop(tmp_path)
+    terminal = FakeDesktopTerminal(desktop)
+    terminal.closed = False
+    ops = relay.RelayOpClient(terminal)  # type: ignore[arg-type]
+    terminal.send_payload = lambda _payload: None  # type: ignore[method-assign]
+    kicked = RelayConflictError("relay_session_conflict")
+    threading.Timer(0.2, lambda: terminal.fail(kicked)).start()
+    started = time.monotonic()
+    with pytest.raises(RelayConflictError):
+        ops.request("bootstrap-request", timeout_seconds=30.0)
+    assert time.monotonic() - started < 5.0
+
+
+def test_heartbeat_fails_the_generation_when_the_relay_stops_answering() -> None:
+    released = threading.Event()
+
+    def script(server: FakeWs2Server, connection: WebSocketConnection) -> None:
+        server.receive_json(connection)
+        connection.send_json(_ack())
+        released.wait(5.0)
+
+    server = FakeWs2Server(script)
+    terminal = _terminal(server, ack_timeout_seconds=0.2)
+    try:
+        terminal.connect(timeout_seconds=5.0)
+        terminal.heartbeat()
+        time.sleep(0.3)
+        with pytest.raises(RelayClosedError, match="relay_heartbeat_timeout"):
+            terminal.heartbeat()
+        assert terminal.wait_failed(1.0)
+        assert terminal.failure is not None
+        assert terminal.failure.code == "relay_heartbeat_timeout"
+    finally:
+        released.set()
+        terminal.close()
+        server.close()
+
+
+def test_a_payload_handler_bug_still_fails_the_generation() -> None:
+    def script(server: FakeWs2Server, connection: WebSocketConnection) -> None:
+        server.receive_json(connection)
+        connection.send_json(_ack())
+        connection.send_json({"type": "data", "payload": {"zcode_type": "x"}})
+        time.sleep(0.5)
+
+    server = FakeWs2Server(script)
+    terminal = _terminal(server)
+
+    def broken(_payload: object) -> None:
+        raise TypeError("fixture")
+
+    terminal.set_payload_handler(broken)
+    try:
+        terminal.connect(timeout_seconds=5.0)
+        assert terminal.wait_failed(5.0)
+        assert terminal.failure is not None
+        assert terminal.failure.code == "relay_receiver_failed"
+    finally:
+        terminal.close()
+        server.close()
+
+
+def test_a_tampered_ciphertext_is_a_typed_decrypt_failure(tmp_path: Path) -> None:
+    value = _v2os("secret")
+    tampered = value[:-2] + ("AA" if not value.endswith("AA") else "BB")
+    with pytest.raises(ZCodeRelayError, match="credential_decrypt_failed"):
+        relay.decrypt_desktop_credential(
+            tampered, tmp_path / "c.json", home=tmp_path, load_key=lambda _path: OS_KEY
+        )
+
+
+@posix_store
+def test_login_refuses_an_unknown_provider(tmp_path: Path) -> None:
+    root = tmp_path / ".zcode" / "v2"
+    _write_store(tmp_path, seal=lambda plain: _v1(plain, tmp_path))
+    credentials = json.loads((root / "credentials.json").read_text())
+    credentials["oauth:active_provider"] = _v1("github", tmp_path)
+    (root / "credentials.json").write_text(json.dumps(credentials))
+
+    with pytest.raises(ZCodeRelayError, match="relay_login_missing"):
+        relay.load_relay_v2_login(tmp_path)

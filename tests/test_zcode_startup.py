@@ -187,6 +187,8 @@ def test_five_minutes_stable_resets_crash_budget():
     ("Multiple", "producer_ambiguous", 0),
     ("High", "producer_ready", 0),
     ("Launch", "producer_ready", 1),
+    ("Desktop4", "producer_ready", 0),
+    ("Desktop4Medium", "producer_child_token_unproved", 0),
 ])
 def test_actual_producer_helper_with_disposable_process_observations(
     scenario, code, launches, tmp_path

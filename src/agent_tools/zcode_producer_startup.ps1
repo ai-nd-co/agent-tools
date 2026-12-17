@@ -59,9 +59,12 @@ function Test-HighOwner($Process) {
 function Get-Proof {
     Assert-Pin
     $all=@(Get-CimInstance Win32_Process -Filter "Name='ZCode.exe' OR Name='node.exe'")
-    # Electron also uses ZCode.exe for Node app-server children without --type.
+    # Electron also uses ZCode.exe for Node app-server children without --type. Desktop 4.x starts
+    # them as `"ZCode.exe" "zcode.cjs" "app-server" ...` from a launcher that exits, so their
+    # parent is gone: a process running zcode.cjs is never the Desktop root.
+    $backendPattern='zcode\.cjs"?\s+"?app-server"?(?:\s|$)'
     $zcodeIds=@($all|Where-Object {$_.Name -eq 'ZCode.exe'}|ForEach-Object {$_.ProcessId})
-    $desktops=@($all|Where-Object {$_.Name -eq 'ZCode.exe' -and $_.CommandLine -notmatch '--type=' -and $_.ParentProcessId -notin $zcodeIds})
+    $desktops=@($all|Where-Object {$_.Name -eq 'ZCode.exe' -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'zcode\.cjs' -and $_.ParentProcessId -notin $zcodeIds})
     if($desktops.Count -eq 0) {return @{code='producer_absent'}}
     if($desktops.Count -ne 1) {return @{code='producer_ambiguous'}}
     $desktop=$desktops[0]
@@ -69,7 +72,8 @@ function Get-Proof {
     if(-not (Test-HighOwner $desktop)) {return @{code='producer_not_high_owner_session'}}
     $hosts=@($all|Where-Object {$_.ParentProcessId -eq $desktop.ProcessId -and $_.ExecutablePath -eq $Executable -and $_.CommandLine -match 'node\.mojom\.NodeService'})
     if(@($hosts|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
-    $children=@($all|Where-Object {$_.ParentProcessId -in @($hosts.ProcessId) -and $_.CommandLine -match 'zcode\.cjs["\s]+app-server(?:\s|$)'})
+    # 3.x: app-server under a NodeService host. 4.x: the pinned ZCode.exe running app-server.
+    $children=@($all|Where-Object {$_.CommandLine -match $backendPattern -and ($_.ParentProcessId -in @($hosts.ProcessId) -or $_.ExecutablePath -eq $Executable)})
     if($children.Count -eq 0) {return @{code='producer_waiting_backend';desktopPid=[int]$desktop.ProcessId}}
     if(@($children|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
     return @{code='producer_ready';desktopPid=[int]$desktop.ProcessId;backendCount=$children.Count;sessionId=$script:sessionId;high=$true}

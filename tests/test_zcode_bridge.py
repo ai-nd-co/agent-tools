@@ -1408,6 +1408,52 @@ def test_discovery_marks_its_catalog_reads_read_only(tmp_path: Path) -> None:
     assert flags[-2:] == [("listTasks", False), ("listPinnedTasks", False)]
 
 
+def test_incomplete_discovery_forgets_targets_desktop_may_have_rerouted(tmp_path: Path) -> None:
+    # listTasks succeeds (Desktop now routes "known" to B), listPinnedTasks times out, so the
+    # bridge never recorded B. It must not keep authorizing "known" under its old binding.
+    other = tmp_path / "other"
+    other.mkdir()
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    controller._known_task_ids.add("known")
+    controller._known_session_ids.add("known")
+    controller._task_workspaces["known"] = {
+        "workspacePath": str(tmp_path.resolve()), "workspaceIdentity": None
+    }
+    pinned_times_out = True
+    methods: list[str] = []
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            methods.append(method)
+            if method == "listTasks":
+                return [{"taskId": "known", "workspacePath": str(other)}]
+            if method == "listPinnedTasks":
+                if pinned_times_out:
+                    raise relay.ZCodeRelayError("channel_read_timeout")
+                return []
+            if method == "sendPrompt":
+                return {"accepted": True}
+            raise AssertionError(method)
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    with pytest.raises(BridgeError):
+        controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "unknown"}, 5)
+    assert not controller._known_task_ids and not controller._task_workspaces
+    assert controller._fatal is None
+    # The next id-only prompt must re-establish "known" from a complete catalog first.
+    pinned_times_out = False
+    methods.clear()
+    controller.call(1, "zcode-task", "sendPrompt", {"taskId": "known", "content": "hi"}, 5)
+    assert methods[:2] == ["listTasks", "listPinnedTasks"]
+    assert controller._task_workspaces["known"]["workspacePath"] == str(other)
+
+
 def test_discovery_timeout_is_not_fatal_to_the_bridge(tmp_path: Path) -> None:
     controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
     controller.workspace = {"workspacePath": str(tmp_path)}

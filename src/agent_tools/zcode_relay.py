@@ -261,6 +261,10 @@ def load_persisted_relay_identity(home: Path | None = None) -> RelayIdentity:
         isinstance(value, str) and 0 < len(value) <= 4096
         for value in (device_sid, stored, device_mid)
     ):
+        if stored is None and isinstance(settings.get("webRemoteControlRelayV2Device"), dict):
+            # ZCode Desktop 4.x moved remote control to the token-based relay V2 and deleted the
+            # V1 pass_hash pairing this terminal authenticates with.
+            raise ZCodeRelayError("relay_pair_v2_unsupported")
         raise ZCodeRelayError("relay_pair_incomplete")
     assert isinstance(device_sid, str)
     assert isinstance(stored, str)

@@ -3,9 +3,8 @@
 # nothing installed at run time.
 #
 # Delivery as the org's other images: the office cluster pulls this image by DIGEST, and its use is a PR in
-# k3s-gpu-cluster that pins the digest this run prints. Feature branches (and this image's own draft branch) publish
-# too, tagged by commit, so a cluster PR can pin an image before the package merge; :main comes only from
-# refs/heads/main.
+# k3s-gpu-cluster that pins the digest this run prints. Feature branches publish too, tagged by commit, so a cluster PR
+# can pin an image before the package merge; :main comes only from refs/heads/main.
 #
 # GitHub-hosted runner on purpose (public repository, no cluster access needed). The base is ~2.6 GB compressed and the
 # baked Python stack ~5 GB (torch and its CUDA wheels), so unused runner toolchains are removed first and the build stops
@@ -16,7 +15,7 @@ name: lora-train image
 
 on:
   push:
-    branches: ['main', 'feat/**', 'draft/lora-train-image']
+    branches: ['main', 'feat/**']
     paths:
       - 'docker/lora-train/**'
       - '.github/workflows/lora-train-image.yml'

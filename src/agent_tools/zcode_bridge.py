@@ -67,7 +67,12 @@ from agent_tools.zcode_relay import (
 BRIDGE_SCHEMA = "ai-nd-co.agent-tools.zcode-bridge-config/v1"
 STATUS_SCHEMA = "ai-nd-co.agent-tools.zcode-bridge-status/v1"
 CLIENT_SCHEMA = "ai-nd-co.agent-tools.zcode-bridge/v1"
-EXPECTED_ZCODE_VERSION = "0.16.5"
+# ZCode CLI versions whose Desktop relay contract this bridge has been verified against. The bridge
+# authenticates to the relay as a V1 external-relay terminal (pass_hash challenge). ZCode Desktop
+# 4.0.0 (CLI 0.18.0) replaced that with a token-based relay V2 and deletes the V1 pairing on start,
+# so 0.18.x cannot be admitted by adding it here: it needs a relay V2 terminal client first.
+SUPPORTED_ZCODE_VERSIONS = frozenset({"0.16.5"})
+_ZCODE_VERSION_RE = re.compile(r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$")
 EXPECTED_CONVERSATION_PROTOCOL = 3
 DEFAULT_RELAY_URL = "wss://zcode.z.ai/ws"
 MIN_PRIVATE_PORT = 49152
@@ -538,7 +543,7 @@ def _installed_zcode_version(zcode_cli: Path) -> str:
         raise BridgeError(
             "zcode_version_unavailable",
             "The installed ZCode version could not be verified.",
-            "Restore the official ZCode 0.16.5 installation, then retry.",
+            f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
         ) from exc
     try:
         version = result.stdout.decode("ascii", errors="strict").strip()
@@ -546,15 +551,22 @@ def _installed_zcode_version(zcode_cli: Path) -> str:
         raise BridgeError(
             "zcode_version_invalid",
             "The installed ZCode version response is invalid.",
-            "Restore the official ZCode 0.16.5 installation, then retry.",
+            f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
         ) from exc
-    if result.returncode != 0 or result.stderr or version != EXPECTED_ZCODE_VERSION:
+    if result.returncode != 0 or result.stderr or version not in SUPPORTED_ZCODE_VERSIONS:
+        installed = version if _ZCODE_VERSION_RE.fullmatch(version) else "unrecognized"
         raise BridgeError(
             "zcode_version_mismatch",
-            "The installed ZCode version does not match the pinned bridge contract.",
-            f"Install ZCode {EXPECTED_ZCODE_VERSION}, then prepare the bridge again.",
+            f"The installed ZCode CLI {installed} is not a verified bridge version "
+            f"({_supported_zcode_text()}).",
+            "Install a verified ZCode version, or release AgentTools with that version verified, "
+            "then prepare the bridge again.",
         )
     return version
+
+
+def _supported_zcode_text() -> str:
+    return "verified: " + ", ".join(sorted(SUPPORTED_ZCODE_VERSIONS))
 
 
 def _check_port_available(address: str, port: int) -> None:
@@ -779,7 +791,10 @@ def load_bridge_config(root: Path) -> BridgeConfig:
             raise ValueError("schema")
         if type(payload.get("allowWorkspaceSelection", False)) is not bool:
             raise ValueError("workspace selection")
-        if payload["schema"] != BRIDGE_SCHEMA or payload["zcodeVersion"] != EXPECTED_ZCODE_VERSION:
+        if (
+            payload["schema"] != BRIDGE_SCHEMA
+            or payload["zcodeVersion"] not in SUPPORTED_ZCODE_VERSIONS
+        ):
             raise ValueError("schema")
         bind_address = str(payload["bindAddress"])
         port = payload["port"]
@@ -875,8 +890,9 @@ def _validate_config_inputs(config: BridgeConfig) -> None:
     if _sha256(config.zcode_cli, "zcode_identity_drift") != config.zcode_cli_sha256:
         raise BridgeError(
             "zcode_identity_drift",
-            "The pinned ZCode CLI identity changed.",
-            "Restore ZCode 0.16.5 and prepare a new bridge root.",
+            f"The pinned ZCode CLI {config.zcode_version} bytes changed: "
+            "ZCode was updated or modified.",
+            "Restore that exact ZCode build, or re-enroll the bridge on a verified version.",
         )
     if (
         _sha256(config.python_executable, "python_identity_drift")

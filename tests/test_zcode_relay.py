@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import struct
 import sys
 import threading
@@ -312,6 +313,60 @@ def test_pairing_store_rejects_unverifiable_permissions(
 
     with pytest.raises(ZCodeRelayError, match="relay_pair_store_invalid"):
         relay._stable_json_file(path, 100)
+
+
+def _write_pair_store(
+    home: Path, settings: dict[str, object], credentials: dict[str, object]
+) -> None:
+    root = home / ".zcode" / "v2"
+    root.mkdir(parents=True)
+    for name, value in (
+        ("setting.json", settings),
+        ("credentials.json", credentials),
+        ("telemetry-state.json", {"deviceMid": "mid-fixture"}),
+    ):
+        path = root / name
+        path.write_text(json.dumps(value), encoding="utf-8")
+        path.chmod(0o600)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+def test_persisted_relay_identity_loads_v1_pairing(tmp_path: Path) -> None:
+    _write_pair_store(
+        tmp_path,
+        {"webRemoteControlExternalRelayDevice": {"deviceSid": "sid-fixture"}},
+        {"web-remote-control:external-relay:pass_hash": "pass-fixture"},
+    )
+
+    identity = relay.load_persisted_relay_identity(tmp_path)
+    assert (identity.device_sid, identity.device_mid) == ("sid-fixture", "mid-fixture")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+def test_persisted_relay_identity_names_the_relay_v2_migration(tmp_path: Path) -> None:
+    # ZCode Desktop 4.x: V1 pairing and pass_hash deleted, V2 device record present.
+    _write_pair_store(
+        tmp_path,
+        {
+            "webRemoteControlRelayV2Device": {
+                "deviceSid": "sid-fixture",
+                "endpointOrigin": "https://example.invalid",
+                "userId": "user-fixture",
+            }
+        },
+        {},
+    )
+
+    with pytest.raises(ZCodeRelayError, match="relay_pair_v2_unsupported"):
+        relay.load_persisted_relay_identity(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+def test_persisted_relay_identity_without_any_pairing_is_incomplete(tmp_path: Path) -> None:
+    _write_pair_store(tmp_path, {}, {})
+
+    with pytest.raises(ZCodeRelayError, match="relay_pair_incomplete"):
+        relay.load_persisted_relay_identity(tmp_path)
 
 
 def test_websocket_client_rejects_subprotocol_mismatch(

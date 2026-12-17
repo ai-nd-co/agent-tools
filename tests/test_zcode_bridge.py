@@ -219,21 +219,82 @@ def test_prepare_rejects_ambiguous_explicit_tailscale_bind(tmp_path: Path) -> No
     assert failure.value.code == "bind_ip_not_current"
 
 
-def test_prepare_rejects_wrong_zcode_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _fake_zcode_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: bytes
+) -> Path:
     zcode = tmp_path / "zcode.cjs"
     zcode.write_text("fixture", encoding="ascii")
     monkeypatch.setattr(bridge.shutil, "which", lambda _name: str(zcode))
     monkeypatch.setattr(
         bridge,
         "_bounded_subprocess",
-        lambda _command, timeout: SimpleNamespace(stdout=b"0.16.6\n", stderr=b"", returncode=0),
+        lambda _command, timeout: SimpleNamespace(stdout=stdout, stderr=b"", returncode=0),
     )
+    return zcode
+
+
+def test_supported_zcode_versions_are_explicit() -> None:
+    # 0.18.x (Desktop 4.x) uses the relay V2 this bridge cannot authenticate to; see the constant.
+    assert bridge.SUPPORTED_ZCODE_VERSIONS == frozenset({"0.16.5"})
+
+
+def test_prepare_accepts_verified_zcode_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, b"0.16.5\n")
+
+    assert bridge._installed_zcode_version(zcode) == "0.16.5"
+
+
+@pytest.mark.parametrize("installed", ["0.16.6", "0.16.9", "0.18.0", "0.18.4"])
+def test_prepare_rejects_unverified_zcode_version_and_names_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: str
+) -> None:
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, installed.encode("ascii") + b"\n")
 
     with pytest.raises(BridgeError) as failure:
         bridge._installed_zcode_version(zcode)
     assert failure.value.code == "zcode_version_mismatch"
+    assert f"ZCode CLI {installed} " in str(failure.value)
+    assert "verified: 0.16.5" in str(failure.value)
+
+
+def test_prepare_does_not_echo_an_unrecognized_zcode_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, b"0.16.5 <script>\n")
+
+    with pytest.raises(BridgeError) as failure:
+        bridge._installed_zcode_version(zcode)
+    assert failure.value.code == "zcode_version_mismatch"
+    assert "<script>" not in str(failure.value)
+    assert "ZCode CLI unrecognized " in str(failure.value)
+
+
+@pytest.mark.parametrize(("version", "admitted"), [("0.16.5", True), ("0.18.0", False)])
+def test_config_load_admits_only_verified_zcode_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, admitted: bool
+) -> None:
+    payload: dict[str, object] = dict.fromkeys(bridge._CONFIG_FIELDS, "x")
+    payload.update(schema=bridge.BRIDGE_SCHEMA, zcodeVersion=version, port=55320)
+    monkeypatch.setattr(
+        bridge, "_read_private", lambda _path, _maximum: json.dumps(payload).encode("ascii")
+    )
+
+    class ReachedBind(Exception):
+        pass
+
+    def reached(_address: str, _port: object) -> None:
+        raise ReachedBind
+
+    monkeypatch.setattr(bridge, "validate_bridge_bind", reached)
+    if admitted:
+        with pytest.raises(ReachedBind):
+            bridge.load_bridge_config(tmp_path)
+    else:
+        with pytest.raises(BridgeError) as failure:
+            bridge.load_bridge_config(tmp_path)
+        assert failure.value.code == "config_invalid"
 
 
 def test_prepare_reports_occupied_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

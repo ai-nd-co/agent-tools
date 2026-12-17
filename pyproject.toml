@@ -112,14 +112,6 @@ packages = ["agent_tools"]
 module = ["misaki", "misaki.*", "winrt", "winrt.*"]
 ignore_missing_imports = true
 
-# 2026-12-17: zcode_bridge and voice_onboarding are hash-pinned by the ZCode bridge enrollment, so
-# even a typing-only edit forces re-enrollment on the owner's PC. Their mypy errors (16 on Linux,
-# 9 of them also on win32) are fixed with the next bridge release (owner: agent-hub), which also
-# removes this override; check both platforms then.
-[[tool.mypy.overrides]]
-module = ["agent_tools.zcode_bridge", "agent_tools.voice_onboarding"]
-ignore_errors = true
-
 [[tool.mypy.overrides]]
 module = ["kokoro"]
 ignore_missing_imports = true

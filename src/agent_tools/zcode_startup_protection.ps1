@@ -7,6 +7,7 @@ param(
     [switch]$Quiet
 )
 $ErrorActionPreference = 'Stop'
+$env:PSModulePath=Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\WindowsPowerShell\v1.0\Modules'
 $admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $owner = [System.Security.Principal.SecurityIdentifier]::new($OwnerSid)

@@ -927,11 +927,41 @@ def test_native_history_never_substitutes_a_preamble_for_an_unfinished_answer() 
     {"hasMore": False, "rows": [{"rowId": 1, "turnId": "bad id"}]},
     {"hasMore": False, "rows": [
         {"rowId": 1, "turnId": "turn-one", "kind": "turnHeader", "state": "invented"}]},
+    {"hasMore": False, "rows": [{"rowId": 10**400, "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": -(10**400), "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": float("nan"), "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": float("inf"), "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": [1], "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": {"id": 1}, "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [
+        {"rowId": 1, "turnId": "turn-one", "kind": "turnHeader", "state": ["running"]}]},
+    {"hasMore": False, "rows": [
+        {"rowId": 1, "turnId": "turn-one", "kind": "turnHeader", "state": {"a": 1}}]},
+    {"hasMore": False, "rows": [
+        {"rowId": 1, "turnId": "turn-one", "kind": "assistantText",
+         "state": ["complete"], "text": "answer"}]},
+    {"hasMore": False, "rows": [
+        {"rowId": 1, "turnId": "turn-one", "kind": "assistantText",
+         "state": "complete", "text": ["answer"]}]},
 ])
 def test_native_history_rejects_invalid_proof(page: object) -> None:
     with pytest.raises(BridgeError) as failure:
         bridge._native_turn_history("session-one", page)
     assert failure.value.code == "history_schema_invalid"
+
+
+def test_native_history_keeps_large_finite_integer_and_float_row_ids() -> None:
+    result = bridge._native_turn_history("session-one", {"hasMore": False, "rows": [
+        {"rowId": 10**300, "turnId": "turn-one", "kind": "turnHeader",
+         "state": "completedSuccess"},
+        {"rowId": 10**300 + 1, "turnId": "turn-one", "kind": "assistantText",
+         "state": "complete", "text": "first"},
+        {"rowId": 1.5e300, "turnId": "turn-one", "kind": "assistantText",
+         "state": "complete", "text": "latest"},
+    ]}, {"turn-one": "runtime-turn-one"})
+    assert result["turns"] == [
+        {"turnId": "runtime-turn-one", "status": "completed", "finalText": "latest"}
+    ]
 
 
 def test_native_history_marks_bounded_or_paged_results_incomplete() -> None:

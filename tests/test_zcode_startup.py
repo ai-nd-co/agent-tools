@@ -206,6 +206,69 @@ def test_actual_producer_helper_with_disposable_process_observations(
     assert lines[1]["launches"] == launches
 
 
+_MODULE_PATH_RESET = (
+    "$env:PSModulePath=Join-Path ([Environment]::GetFolderPath('Windows')) "
+    "'System32\\WindowsPowerShell\\v1.0\\Modules'"
+)
+
+
+@pytest.mark.parametrize("helper", [
+    "zcode_producer_startup.ps1", "zcode_startup_launch.ps1", "zcode_startup_task.ps1",
+    "zcode_startup_protection.ps1", "tts_startup_task.ps1",
+])
+def test_startup_helpers_reset_module_path_before_any_command(helper):
+    # A PowerShell 7 ancestor hands Windows PowerShell its own module path; module cmdlets such
+    # as Get-FileHash and ConvertTo-Json then resolve to incompatible PowerShell 7 modules.
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "src/agent_tools" / helper).read_text(encoding="utf-8")
+    body = [line for line in source.split("\n)\n", 1)[1].splitlines() if line.strip()]
+    assert body[0].replace(" ", "").replace('"', "'") == "$ErrorActionPreference='Stop'"
+    assert body[1] == _MODULE_PATH_RESET
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="real PowerShell helper/token fixture")
+def test_producer_helper_survives_a_powershell_7_module_path(tmp_path):
+    import shutil
+
+    import win32api
+    import win32con
+    import win32security
+
+    from agent_tools.tts_startup import _windows_system_directory
+
+    pwsh = shutil.which("pwsh")
+    modules = Path(pwsh).resolve().parent / "Modules" if pwsh else None
+    if modules is None or not (modules / "Microsoft.PowerShell.Utility").is_dir():
+        pytest.skip("PowerShell 7 and its Utility module are not installed")
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        owner = win32security.ConvertSidToStringSid(
+            win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        )
+    finally:
+        token.Close()
+    if not _high_owner_session(os.getpid(), owner):
+        pytest.skip("the producer helper requires a High interactive owner session")
+    root = Path(__file__).resolve().parents[1]
+    # Force the PowerShell 7 module path whatever shell launched pytest; the fixture hashes with
+    # .NET and leaves the path alone, so only the helper's own reset lets Get-FileHash resolve.
+    # Windows environment names are case-insensitive: drop every spelling before prepending.
+    inherited = os.environ.get("PSModulePath", "")
+    environment = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    environment["PSModulePath"] = os.pathsep.join(
+        part for part in (str(modules), inherited) if part
+    )
+    result = subprocess.run([
+        str(_windows_system_directory() / "WindowsPowerShell/v1.0/powershell.exe"),
+        "-NoProfile", "-File", str(root / "tests/fixtures/zcode_producer_startup.ps1"),
+        "-Helper", str(root / "src/agent_tools/zcode_producer_startup.ps1"),
+        "-Scenario", "High", "-FixtureRoot", str(tmp_path),
+    ], capture_output=True, text=True, timeout=30, env=environment)
+    assert result.returncode == 0, result.stderr
+    lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+    assert lines[0]["code"] == "producer_ready"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="real Windows process tokens")
 def test_actual_token_matches_current_owner_and_rejects_other_owner():
     import win32api

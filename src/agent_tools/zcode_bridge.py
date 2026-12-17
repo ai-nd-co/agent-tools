@@ -26,7 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, TypeGuard, cast
 
 from agent_tools.tts_startup import (
     ProcessIdentity,
@@ -217,6 +217,16 @@ def _native_turn_anchors(
     return result
 
 
+def _is_history_row_id(value: object) -> TypeGuard[int | float]:
+    # Exact types keep booleans out; an int beyond float range is malformed, not a crash.
+    if type(value) is not int and type(value) is not float:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _native_turn_history(
     session_id: str, page: object, anchors: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
@@ -235,24 +245,25 @@ def _native_turn_history(
     for row in page["rows"]:
         if not isinstance(row, Mapping):
             raise invalid()
-        row_id, turn_id = row.get("rowId"), row.get("turnId")
-        if type(row_id) not in (int, float) or not math.isfinite(row_id) or row_id in row_ids or \
+        row_id, turn_id, state = row.get("rowId"), row.get("turnId"), row.get("state")
+        if not _is_history_row_id(row_id) or row_id in row_ids or \
                 not isinstance(turn_id, str) or not _NAME_RE.fullmatch(turn_id):
             raise invalid()
         row_ids.add(row_id)
         if row.get("visibility") not in (None, "visible"):
             continue
         if row.get("kind") == "turnHeader":
-            if row.get("state") not in states or turn_id in headers:
+            if not isinstance(state, str) or state not in states or turn_id in headers:
                 raise invalid()
-            headers[turn_id] = row_id, states[row["state"]]
+            headers[turn_id] = row_id, states[state]
         elif row.get("kind") == "assistantText":
-            if not isinstance(row.get("text"), str) or row.get("state") not in {
+            text = row.get("text")
+            if not isinstance(text, str) or not isinstance(state, str) or state not in {
                 "streaming", "complete", "interrupted", "failed"
             }:
                 raise invalid()
             if turn_id not in answers or answers[turn_id][0] < row_id:
-                answers[turn_id] = row_id, row["text"], row["state"]
+                answers[turn_id] = row_id, text, state
     turns: list[dict[str, str]] = []
     complete = not page["hasMore"]
     total_bytes = 0
@@ -1602,8 +1613,9 @@ class _BridgeRelayController:
                 if not isinstance(result, Mapping):
                     raise BridgeError("history_schema_invalid", "ZCode returned invalid history.",
                                       "Check the conversation on the computer.")
+                # Snapshot task IDs are authorized as known strings by _scope_argument.
                 result = {**result, "voxTurnHistory": _native_turn_history(
-                    scoped_argument["taskId"], rows)}
+                    cast(str, scoped_argument["taskId"]), rows)}
             if self.config.allow_workspace_selection and (channel, method) == (
                 "zcode-task", "listTasks"
             ):
@@ -1679,7 +1691,7 @@ class _BridgeRelayController:
 
     def _scope_argument(
         self, channel: str, operation: str, argument: object
-    ) -> object:
+    ) -> dict[str, object]:
         pair = (channel, operation)
         if pair not in _ALLOWED_CALLS and pair not in _ALLOWED_EVENTS:
             raise BridgeError(

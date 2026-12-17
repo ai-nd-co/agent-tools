@@ -308,7 +308,7 @@ def test_pairing_store_rejects_unverifiable_permissions(
     monkeypatch.setattr(
         relay,
         "_verify_pairing_permissions",
-        lambda _path, _metadata: (_ for _ in ()).throw(OSError("unsafe")),
+        lambda _path, _metadata, **_kwargs: (_ for _ in ()).throw(OSError("unsafe")),
     )
 
     with pytest.raises(ZCodeRelayError, match="relay_pair_store_invalid"):

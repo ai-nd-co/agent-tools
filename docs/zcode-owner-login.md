@@ -86,6 +86,19 @@ Steps:
 6. In the authorized activation window, keep Vox disconnected. Check the producer first. The wrapper refuses an existing ZCode Desktop that runs at Medium integrity, and it never replaces one, so Davron closes Desktop (the wrapper then launches it once, High) or restarts it elevated himself. Remote tools must not close or start Desktop in his session. Then enable and start the task. Do not copy the old `workspace-identity.json`. The bridge writes a new one while connecting to the relay, before it reports `ready`, so a failed start can also leave one behind. Check the new file's `config_sha256` against the new config, and check that its `workspace_key` and `workspace_identity` equal the backed-up values. On any mismatch, stop and investigate.
 7. Verify High/owner execution and bridge `ready` with the same server ID, workspace and capabilities. Then verify a read-only task list from the existing Vox profile. Finally verify a supervised stop that does not respawn, followed by a scheduled restart.
 
+### Store permissions and the bridge port
+
+- The V2 loader accepts read-only grants (read and execute rights only) for other SIDs on `setting.json`, `credentials.json` and `telemetry-state.json`. On home-pc the Codex Windows sandbox gives `CodexSandboxUsers` RX on `~/.zcode`, which this exception exists for. Leave that grant alone. A reader cannot use the sealed credential values without the owner's Credential Manager key. Any grant that allows write, append, delete, `WRITE_DAC` or `WRITE_OWNER`, and any grant to a principal other than the owner, SYSTEM or Administrators, is still refused (`relay_pair_store_invalid`). The 3.x V1 pairing keeps the strict owner-only check.
+- Windows' HNS/WinNAT reserves random blocks of 100 ports in the dynamic range at boot, and on 2026-12-17 one of them covered 55320. `prepare` then reports `port_occupied`, and the task fails at logon. Check with `netsh int ipv4 show excludedportrange protocol=tcp`. On home-pc, 55320 is now an administered exclusion, so HNS never takes it. The bridge can still bind it, because an administered exclusion stops dynamic allocation, not an explicit bind. It was added with no VM or WSL running:
+
+  ```powershell
+  net stop winnat
+  netsh int ipv4 add excludedportrange protocol=tcp startport=55320 numberofports=1 store=persistent
+  net start winnat
+  ```
+
+  To undo it, run `netsh int ipv4 delete excludedportrange protocol=tcp startport=55320 numberofports=1 store=persistent`. Restarting winnat drops any reservation that is already active, and it briefly interrupts NAT networking for running VMs and WSL.
+
 ### Scheduled task over ssh
 
 `zcode_startup_task.ps1` only installs, queries and removes a disabled task. On an enabled task, `Query` reports `present=true`, `exactDisabled=false`, which does not prove that the enabled definition is the exact registered one. Check that separately with `Export-ScheduledTask` against the receipt's `registered.xml`, which differs only in `Enabled`. Enabling, disabling and starting use the standard cmdlets from an elevated ssh session, which runs in session 0 and opens no window:

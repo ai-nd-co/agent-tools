@@ -1037,3 +1037,74 @@ def test_an_authenticated_socket_gets_the_idle_timeout_not_the_handshake_one() -
         released.set()
         terminal.close()
         server.close()
+
+
+# Store ACLs: a read-only grant for another SID (Codex's sandbox group on ~/.zcode) is accepted for
+# the V2 store; anything that can write, delete, or take ownership is refused.
+OWNER = "S-1-5-21-1-2-3-1001"
+ALLOWED = {OWNER, "S-1-5-18", "S-1-5-32-544"}
+SANDBOX = "S-1-5-21-1-2-3-1009"
+FULL = 0x001F01FF
+
+
+@pytest.mark.parametrize("mask", [0x001200A9, 0x00120089, 0x80000000, 0xA0000000])
+@pytest.mark.parametrize("sid", [SANDBOX, "S-1-5-21-9-9-9-4242"])
+def test_v2_store_accepts_read_only_grants_for_other_sids(mask: int, sid: str) -> None:
+    aces = [(0, FULL, OWNER), (0, FULL, "S-1-5-18"), (0, mask, sid)]
+    relay._check_pairing_grants(aces, ALLOWED, allow_read_grants=True)
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [
+        0x00120116 | 0x001200A9,  # W
+        0x001301BF,  # M (includes DELETE)
+        FULL,  # F
+        0x001200A9 | 0x00080000,  # RX + WRITE_OWNER
+        0x001200A9 | 0x00040000,  # RX + WRITE_DAC
+        0x001200A9 | 0x00010000,  # RX + DELETE
+        0x10000000,  # GENERIC_ALL
+        0x40000000,  # GENERIC_WRITE
+        0x001200A9 | 0x00000004,  # RX + FILE_APPEND_DATA
+    ],
+)
+def test_v2_store_refuses_any_writing_grant_for_other_sids(mask: int) -> None:
+    with pytest.raises(OSError, match="broad grant"):
+        relay._check_pairing_grants(
+            [(0, FULL, OWNER), (0, mask, SANDBOX)], ALLOWED, allow_read_grants=True
+        )
+
+
+def test_v1_pairing_still_refuses_even_a_read_grant() -> None:
+    with pytest.raises(OSError, match="broad grant"):
+        relay._check_pairing_grants(
+            [(0, FULL, OWNER), (0, 0x001200A9, SANDBOX)], ALLOWED, allow_read_grants=False
+        )
+
+
+def test_owner_system_and_administrators_keep_full_access() -> None:
+    relay._check_pairing_grants(
+        [(0, FULL, sid) for sid in sorted(ALLOWED)], ALLOWED, allow_read_grants=False
+    )
+
+
+def test_non_allow_ace_types_are_refused() -> None:
+    with pytest.raises(OSError, match="unsupported grant"):
+        relay._check_pairing_grants([(5, 0x001200A9, SANDBOX)], ALLOWED, allow_read_grants=True)
+
+
+def test_only_the_v2_loader_admits_read_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[tuple[str, bool]] = []
+
+    def record(path: Path, _maximum: int, *, allow_read_grants: bool = False) -> object:
+        seen.append((path.name, allow_read_grants))
+        raise ZCodeRelayError("relay_pair_store_invalid")
+
+    monkeypatch.setattr(relay, "_stable_json_file", record)
+    with pytest.raises(ZCodeRelayError):
+        relay.load_relay_v2_login(tmp_path)
+    with pytest.raises(ZCodeRelayError):
+        relay.load_persisted_relay_identity(tmp_path)
+    assert seen == [("setting.json", True), ("setting.json", False)]

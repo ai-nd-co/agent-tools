@@ -58,6 +58,7 @@ from agent_tools.zcode_relay import (
     RelayIdentity,
     RelayOpClient,
     RelayTerminal,
+    RelayTerminalV2,
     VSBuffer,
     WebSocketConnection,
     ZCodeRelayError,
@@ -72,7 +73,9 @@ CLIENT_SCHEMA = "ai-nd-co.agent-tools.zcode-bridge/v1"
 # 4.0.0 (CLI 0.18.0) replaced that with a token-based relay V2 and deletes the V1 pairing on start,
 # so 0.18.x cannot be admitted by adding it here: it needs a relay V2 terminal client first. The
 # version also reaches Vox in bridge.ready, and Vox accepts only its own pinned version.
-SUPPORTED_ZCODE_VERSIONS = frozenset({"0.16.5"})
+SUPPORTED_ZCODE_VERSIONS = frozenset({"0.16.5", "0.18.0", "0.18.4"})
+# ZCode Desktop 4.x (CLI 0.18.x) speaks relay V2: token login with Desktop's Z.ai session.
+RELAY_V2_ZCODE_VERSIONS = frozenset({"0.18.0", "0.18.4"})
 _ZCODE_VERSION_RE = re.compile(r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$")
 EXPECTED_CONVERSATION_PROTOCOL = 3
 DEFAULT_RELAY_URL = "wss://zcode.z.ai/ws"
@@ -1564,7 +1567,8 @@ class _BridgeRelayController:
                 )
 
     def start(self) -> None:
-        self.persisted_identity = load_persisted_relay_identity()
+        if self.config.zcode_version not in RELAY_V2_ZCODE_VERSIONS:
+            self.persisted_identity = load_persisted_relay_identity()
         try:
             self._connect(reconnect=False)
         except Exception:
@@ -2148,14 +2152,16 @@ class _BridgeRelayController:
                     )
                     break
                 transient = isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)) or (
-                    isinstance(error, ZCodeRelayError) and error.code in {
+                    isinstance(error, ZCodeRelayError) and (error.code in {
                         "websocket_closed", "websocket_io_error", "websocket_upgrade_closed",
                         "relay_closed", "relay_io_error",
                         "relay_auth_timeout", "relay_operation_timeout",
                         "websocket_upgrade_retryable_408", "websocket_upgrade_retryable_429",
                         "websocket_upgrade_retryable_500", "websocket_upgrade_retryable_502",
                         "websocket_upgrade_retryable_503", "websocket_upgrade_retryable_504",
-                    }
+                        # Relay V2: Desktop's remote control is off, or the token service is down.
+                        "relay_desktop_offline", "relay_internal_error", "relay_token_io_error",
+                    } or error.code.startswith("relay_token_retryable_"))
                 )
                 if not transient:
                     self._fatal = BridgeError(
@@ -2183,9 +2189,13 @@ class _BridgeRelayController:
             terminal.close()
 
     def _connect(self, *, reconnect: bool) -> None:
-        if self.persisted_identity is None:
+        terminal: RelayTerminal
+        if self.config.zcode_version in RELAY_V2_ZCODE_VERSIONS:
+            terminal = RelayTerminalV2()
+        elif self.persisted_identity is None:
             raise ZCodeRelayError("relay_pair_incomplete")
-        terminal = RelayTerminal(self.persisted_identity, url=self.config.relay_url)
+        else:
+            terminal = RelayTerminal(self.persisted_identity, url=self.config.relay_url)
         self._candidate_terminal = terminal
         self._rebind_committed = False
         ops = RelayOpClient(terminal)

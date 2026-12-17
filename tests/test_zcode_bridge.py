@@ -234,19 +234,21 @@ def _fake_zcode_version(
 
 
 def test_supported_zcode_versions_are_explicit() -> None:
-    # 0.18.x (Desktop 4.x) uses the relay V2 this bridge cannot authenticate to; see the constant.
-    assert bridge.SUPPORTED_ZCODE_VERSIONS == frozenset({"0.16.5"})
+    # 0.16.5 is Desktop 3.x (relay V1); 0.18.x is Desktop 4.x (relay V2).
+    assert bridge.SUPPORTED_ZCODE_VERSIONS == frozenset({"0.16.5", "0.18.0", "0.18.4"})
+    assert bridge.RELAY_V2_ZCODE_VERSIONS == frozenset({"0.18.0", "0.18.4"})
 
 
+@pytest.mark.parametrize("installed", ["0.16.5", "0.18.0", "0.18.4"])
 def test_prepare_accepts_verified_zcode_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: str
 ) -> None:
-    zcode = _fake_zcode_version(tmp_path, monkeypatch, b"0.16.5\n")
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, installed.encode("ascii") + b"\n")
 
-    assert bridge._installed_zcode_version(zcode) == "0.16.5"
+    assert bridge._installed_zcode_version(zcode) == installed
 
 
-@pytest.mark.parametrize("installed", ["0.16.6", "0.16.9", "0.18.0", "0.18.4"])
+@pytest.mark.parametrize("installed", ["0.16.6", "0.16.9", "0.18.1", "0.18.5", "0.19.0"])
 def test_prepare_rejects_unverified_zcode_version_and_names_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: str
 ) -> None:
@@ -256,7 +258,7 @@ def test_prepare_rejects_unverified_zcode_version_and_names_it(
         bridge._installed_zcode_version(zcode)
     assert failure.value.code == "zcode_version_mismatch"
     assert f"ZCode CLI {installed} " in str(failure.value)
-    assert "verified: 0.16.5" in str(failure.value)
+    assert "verified: 0.16.5, 0.18.0, 0.18.4" in str(failure.value)
 
 
 def test_prepare_does_not_echo_an_unrecognized_zcode_version(
@@ -296,7 +298,9 @@ def test_prepare_reports_an_unclean_version_probe_as_unavailable(
     assert failure.value.code == "zcode_version_unavailable"
 
 
-@pytest.mark.parametrize(("version", "admitted"), [("0.16.5", True), ("0.18.0", False)])
+@pytest.mark.parametrize(
+    ("version", "admitted"), [("0.16.5", True), ("0.18.0", True), ("0.18.1", False)]
+)
 def test_config_load_admits_only_verified_zcode_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, admitted: bool
 ) -> None:

@@ -17,10 +17,12 @@ import struct
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import zlib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -138,7 +140,10 @@ def decrypt_credential(value: str, secret: str) -> str:
     iv, tag, ciphertext = (_b64url_decode(part) for part in parts)
     if len(iv) != 12 or len(tag) != 16:
         raise ZCodeRelayError("credential_ciphertext_invalid")
-    key = hashlib.sha256(secret.encode("utf-8")).digest()
+    return _open_sealed(iv, tag, ciphertext, hashlib.sha256(secret.encode("utf-8")).digest())
+
+
+def _open_sealed(iv: bytes, tag: bytes, ciphertext: bytes, key: bytes) -> str:
     try:
         plain = AESGCM(key).decrypt(iv, ciphertext + tag, None)
         return plain.decode("utf-8")
@@ -1578,6 +1583,324 @@ class RelayTerminal:
                     exc if isinstance(exc, ZCodeRelayError) else RelayClosedError("relay_io_error")
                 )
                 self._failure_event.set()
+
+
+# ZCode Desktop 4.x (CLI 0.18.x) relay V2. Desktop registers itself as a device with the signed-in
+# Z.ai account and keeps `webRemoteControlRelayV2Device` in setting.json. A terminal exchanges the
+# same account's JWT for a short-lived token (`POST <origin>/api/v1/remote/token`, role
+# `terminal`), connects to `/api/v1/remote/ws2?token=…&mid=…` and names the device in `auth_init`.
+# There is no challenge. As in Desktop's QR link and the V1 terminal, `mid` is Desktop's own
+# deviceMid: live, the relay matched that mid at once and left a fresh mid `waiting`. The bridge
+# reuses Desktop's own login from its credential store, so it needs no password and stores no
+# new credential; tokens and the JWT stay in memory only.
+RELAY_V2_ORIGINS = frozenset({"https://zcode.z.ai"})
+_RELAY_V2_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{21}[AQgw]")
+_RELAY_V2_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_CREDENTIAL_KEY_RE = re.compile(r"[A-Za-z0-9_-]{43}")
+# @napi-rs/keyring on Windows: generic credential "<account>.<service>", UTF-16 secret.
+_CREDENTIAL_KEY_SERVICE = "ZCode Credential Encryption"
+_RELAY_V2_ERRORS = {
+    "AUTH_FAILED": "relay_auth_failed",
+    "WRONG_PARAM": "relay_schema_drift",
+    "INTERNAL": "relay_internal_error",
+    "DEVICE_OFFLINE": "relay_desktop_offline",
+}
+
+
+@dataclass(frozen=True)
+class RelayV2Login:
+    device_sid: str
+    device_mid: str
+    endpoint_origin: str
+    jwt: str = field(repr=False)
+
+
+def _load_credential_key(credentials_path: Path) -> bytes:
+    if sys.platform != "win32":
+        raise ZCodeRelayError("credential_key_unavailable")
+    account = hashlib.sha256(os.path.abspath(credentials_path).encode("utf-8")).hexdigest()
+    try:
+        win32cred = importlib.import_module("win32cred")
+        record = win32cred.CredRead(
+            f"{account}.{_CREDENTIAL_KEY_SERVICE}", win32cred.CRED_TYPE_GENERIC
+        )
+        encoded = bytes(record["CredentialBlob"]).decode("utf-16-le")
+    except Exception as exc:
+        # Includes ERROR_NO_SUCH_LOGON_SESSION: the key is only readable in the owner's logon.
+        raise ZCodeRelayError("credential_key_unavailable") from exc
+    if not _CREDENTIAL_KEY_RE.fullmatch(encoded):
+        raise ZCodeRelayError("credential_key_unavailable")
+    return _b64url_decode(encoded)
+
+
+def decrypt_desktop_credential(
+    value: str,
+    credentials_path: Path,
+    *,
+    home: Path,
+    load_key: Callable[[Path], bytes] = _load_credential_key,
+) -> str:
+    if not value.startswith("enc:"):
+        return value
+    if value.startswith("enc:v1:"):
+        return decrypt_credential(value, credential_secret(home=home))
+    parts = value[len("enc:v2:") :].split(":") if value.startswith("enc:v2:") else []
+    if len(parts) != 3 or not re.fullmatch(r"[a-f0-9]{24}", parts[1]):
+        raise ZCodeRelayError("credential_ciphertext_invalid")
+    if parts[0] != "os":
+        raise ZCodeRelayError("credential_store_unsupported")
+    key = load_key(credentials_path)
+    if len(key) != 32 or hashlib.sha256(key).hexdigest()[:24] != parts[1]:
+        raise ZCodeRelayError("credential_key_mismatch")
+    sealed = parts[2].split(".")
+    if len(sealed) != 3:
+        raise ZCodeRelayError("credential_ciphertext_invalid")
+    iv, tag, ciphertext = (_b64url_decode(part) for part in sealed)
+    if len(iv) != 12 or len(tag) != 16:
+        raise ZCodeRelayError("credential_ciphertext_invalid")
+    return _open_sealed(iv, tag, ciphertext, key)
+
+
+def load_relay_v2_login(
+    home: Path | None = None,
+    *,
+    load_key: Callable[[Path], bytes] = _load_credential_key,
+) -> RelayV2Login:
+    """Read Desktop's V2 device record and its signed-in account's JWT, as Desktop does."""
+    resolved_home = (home or Path.home()).resolve()
+    root = resolved_home / ".zcode" / "v2"
+    credentials_path = root / "credentials.json"
+    settings = _stable_json_file(root / "setting.json", 2 * 1024 * 1024)
+    credentials = _stable_json_file(credentials_path, 2 * 1024 * 1024)
+    telemetry = _stable_json_file(root / "telemetry-state.json", 512 * 1024)
+    if not all(isinstance(item, dict) for item in (settings, credentials, telemetry)):
+        raise ZCodeRelayError("relay_pair_store_invalid")
+    assert isinstance(settings, dict) and isinstance(credentials, dict)
+    assert isinstance(telemetry, dict)
+    device = settings.get("webRemoteControlRelayV2Device")
+    if not isinstance(device, dict):
+        raise ZCodeRelayError("relay_pair_incomplete")
+    device_sid, user_id, origin = (
+        device.get("deviceSid"), device.get("userId"), device.get("endpointOrigin")
+    )
+    device_mid = telemetry.get("deviceMid")
+    if not all(
+        isinstance(value, str) and _RELAY_V2_ID_RE.fullmatch(value)
+        for value in (device_sid, user_id, device_mid)
+    ):
+        raise ZCodeRelayError("relay_pair_incomplete")
+    if origin not in RELAY_V2_ORIGINS:
+        raise ZCodeRelayError("relay_origin_unsupported")
+    assert isinstance(device_sid, str) and isinstance(origin, str)
+    assert isinstance(device_mid, str)
+
+    def read(key: str) -> str:
+        value = credentials.get(key)
+        if not isinstance(value, str) or not value:
+            raise ZCodeRelayError("relay_login_missing")
+        return decrypt_desktop_credential(
+            value, credentials_path, home=resolved_home, load_key=load_key
+        ).strip()
+
+    # Desktop's getLogin: the active provider's user must own the device record.
+    provider = read("oauth:active_provider")
+    if not re.fullmatch(r"[a-z0-9_-]{1,64}", provider):
+        raise ZCodeRelayError("relay_login_missing")
+    try:
+        user_info = json.loads(read(f"oauth:{provider}:user_info"))
+    except json.JSONDecodeError as exc:
+        raise ZCodeRelayError("relay_login_missing") from exc
+    account = ""
+    if isinstance(user_info, dict):
+        for name in ("id", "user_id"):
+            candidate = user_info.get(name)
+            if isinstance(candidate, str) and candidate.strip():
+                account = candidate.strip()
+                break
+    if account != user_id:
+        raise ZCodeRelayError("relay_login_mismatch")
+    jwt = read("zcodejwttoken")
+    if not 0 < len(jwt) <= 8192 or not re.fullmatch(r"[\x21-\x7e]+", jwt):
+        raise ZCodeRelayError("relay_login_missing")
+    return RelayV2Login(device_sid, device_mid, origin, jwt)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args: object, **_kwargs: object) -> None:
+        return None
+
+
+def request_relay_v2_token(origin: str, jwt: str, timeout_seconds: float = 15.0) -> str:
+    if origin not in RELAY_V2_ORIGINS:
+        raise ZCodeRelayError("relay_origin_unsupported")
+    request = urllib.request.Request(
+        f"{origin}/api/v1/remote/token",
+        data=b'{"role":"terminal"}',
+        headers={"Authorization": f"Bearer {jwt}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=timeout_seconds) as response:
+            raw = response.read(64 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code == 401:
+            raise ZCodeRelayError("relay_login_rejected") from None
+        kind = "retryable" if exc.code in {408, 429} or exc.code >= 500 else "rejected"
+        raise ZCodeRelayError(f"relay_token_{kind}_{exc.code}") from None
+    except (OSError, ValueError) as exc:
+        raise RelayClosedError("relay_token_io_error") from exc
+    body = _strict_json_object(raw, "relay_token_schema_drift") if len(raw) <= 64 * 1024 else {}
+    data = body.get("data")
+    token = data.get("token") if isinstance(data, dict) else None
+    if body.get("code") != 0 or not isinstance(token, str) or not _RELAY_V2_TOKEN_RE.fullmatch(
+        token
+    ):
+        raise ZCodeRelayError("relay_token_schema_drift")
+    return token
+
+
+class RelayTerminalV2(RelayTerminal):
+    """Relay V2 terminal with the RelayTerminal interface the bridge controller uses."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "AgentTools ZCode bridge",
+        load_login: Callable[[], RelayV2Login] = load_relay_v2_login,
+        request_token: Callable[[str, str], str] = request_relay_v2_token,
+        ws_url: Callable[[str], str] | None = None,
+    ) -> None:
+        super().__init__(RelayIdentity("", "", ""), url="", name=name)
+        self._load_login = load_login
+        self._request_token = request_token
+        self._ws_url = ws_url or (
+            lambda origin: "wss://" + origin.removeprefix("https://") + "/api/v1/remote/ws2"
+        )
+
+    def connect(self, timeout_seconds: float = 30.0) -> None:
+        login = self._load_login()
+        token = self._request_token(login.endpoint_origin, login.jwt)
+        url = self._ws_url(login.endpoint_origin) + "?" + urllib.parse.urlencode(
+            {"token": token, "mid": login.device_mid}
+        )
+        self.identity = RelayIdentity(login.device_sid, login.device_mid, "")
+        connection = WebSocketConnection.connect(url, timeout_seconds=timeout_seconds)
+        self._connection = connection
+        # The relay pings; WebSocketConnection.receive answers them without returning, so a
+        # socket timeout alone cannot bound the handshake.
+        expired = threading.Event()
+
+        def expire() -> None:
+            expired.set()
+            connection.close()
+
+        timer = threading.Timer(timeout_seconds, expire)
+        timer.daemon = True
+        timer.start()
+        matched = threading.Event()
+        poller: threading.Thread | None = None
+
+        def poll() -> None:
+            while not matched.wait(2.0):
+                try:
+                    connection.send_json(
+                        {"type": "pair_status_query", "client_ts": int(time.time())}
+                    )
+                except (OSError, ZCodeRelayError):
+                    return
+
+        try:
+            connection.send_json(
+                {
+                    "type": "auth_init",
+                    "device_sid": login.device_sid,
+                    "meta": {"platform": sys.platform, "version": "agent-tools", "name": self.name},
+                    "client_ts": int(time.time()),
+                }
+            )
+            authenticated = False
+            while True:
+                try:
+                    opcode, payload = connection.receive()
+                except RelayClosedError:
+                    if expired.is_set():
+                        raise ZCodeRelayError("relay_auth_timeout") from None
+                    raise
+                if opcode != 1:
+                    raise ZCodeRelayError("relay_auth_non_text")
+                message = _strict_json_object(payload, "relay_auth_json_invalid")
+                kind = message.get("type")
+                if kind == "error":
+                    raise _relay_v2_error(message)
+                if kind == "auth_ack":
+                    if authenticated or message.get("device_sid") != login.device_sid:
+                        raise ZCodeRelayError("relay_schema_drift")
+                    authenticated = True
+                elif kind != "pair_status_ack" or not authenticated:
+                    # Desktop only sends data to a matched terminal.
+                    raise ZCodeRelayError("relay_schema_drift")
+                status = message.get("pair_status")
+                if status == "matched":
+                    break
+                if status != "waiting":
+                    raise ZCodeRelayError("relay_schema_drift")
+                # Desktop is online only while its remote control runs, for example a few seconds
+                # after it starts. Ask again until the handshake deadline.
+                if poller is None:
+                    poller = threading.Thread(target=poll, daemon=True)
+                    poller.start()
+        except BaseException:
+            connection.close()
+            raise
+        finally:
+            timer.cancel()
+            matched.set()
+        self._receiver = threading.Thread(target=self._receive_loop, daemon=True)
+        self._receiver.start()
+
+    def send_payload(self, payload: Mapping[str, object]) -> None:
+        self._send_json({"type": "data", "payload": dict(payload), "client_ts": int(time.time())})
+
+    def heartbeat(self) -> None:
+        self._send_json({"type": "pair_status_query", "client_ts": int(time.time())})
+
+    def _receive_loop(self) -> None:
+        try:
+            assert self._connection is not None
+            while True:
+                opcode, payload = self._connection.receive()
+                if opcode != 1:
+                    raise ZCodeRelayError("relay_message_non_text")
+                message = _strict_json_object(payload, "relay_json_invalid")
+                kind = message.get("type")
+                if kind == "data":
+                    if self._payload_handler:
+                        self._payload_handler(message.get("payload"))
+                elif kind == "error":
+                    raise _relay_v2_error(message)
+                elif kind == "pair_status_ack":
+                    if message.get("pair_status") != "matched":
+                        raise RelayClosedError("relay_desktop_offline")
+                else:
+                    raise ZCodeRelayError("relay_schema_drift")
+        except (ZCodeRelayError, OSError) as exc:
+            if not self._closed_intentionally:
+                self._failure = (
+                    exc if isinstance(exc, ZCodeRelayError) else RelayClosedError("relay_io_error")
+                )
+                self._failure_event.set()
+
+
+def _relay_v2_error(message: Mapping[str, object]) -> ZCodeRelayError:
+    code = message.get("code")
+    if code == "KICKED":
+        return RelayConflictError("relay_session_conflict")
+    resolved = _RELAY_V2_ERRORS.get(code) if isinstance(code, str) else None
+    if resolved == "relay_desktop_offline":
+        return RelayClosedError(resolved)
+    return ZCodeRelayError(resolved or "relay_error")
 
 
 def _strict_json_object(raw: bytes, code: str) -> dict[str, object]:

@@ -1,5 +1,6 @@
 param([string]$Helper,[string]$Scenario,[string]$FixtureRoot)
 $ErrorActionPreference='Stop'
+$env:PSModulePath=Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\WindowsPowerShell\v1.0\Modules'
 $env:NODE_OPTIONS='fixture injection must not reach producer'
 $env:NODE_PATH='C:\fixture\mutable'
 $env:ELECTRON_RUN_AS_NODE='1'

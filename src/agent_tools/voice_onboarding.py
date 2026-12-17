@@ -614,18 +614,20 @@ def _resolve_tailscale_executable() -> Path | None:
         if value:
             candidates.append(Path(value) / "Tailscale" / "tailscale.exe")
     try:
-        import winreg
+        # winreg exists only on Windows; elsewhere this lookup was always skipped.
+        if sys.platform == "win32":
+            import winreg
 
-        for root, key_name in (
-            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Tailscale IPN"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Tailscale IPN"),
-        ):
-            try:
-                with winreg.OpenKey(root, key_name) as key:
-                    install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
-                candidates.append(Path(str(install_dir)) / "tailscale.exe")
-            except OSError:
-                continue
+            for root, key_name in (
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Tailscale IPN"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Tailscale IPN"),
+            ):
+                try:
+                    with winreg.OpenKey(root, key_name) as key:
+                        install_dir, _ = winreg.QueryValueEx(key, "InstallDir")
+                    candidates.append(Path(str(install_dir)) / "tailscale.exe")
+                except OSError:
+                    continue
     except ImportError:
         pass
     matches: list[Path] = []
@@ -645,6 +647,15 @@ def _resolve_tailscale_executable() -> Path | None:
             "Remove the stale installation, then retry.",
         )
     return next(iter(unique.values()), None)
+
+
+def _iphlpapi() -> Any:
+    import ctypes
+
+    # ctypes.WinDLL exists only on Windows; other platforms keep the AttributeError they raised.
+    if sys.platform != "win32":
+        raise AttributeError("module 'ctypes' has no attribute 'WinDLL'")
+    return ctypes.WinDLL("iphlpapi", use_last_error=True)
 
 
 def _windows_adapters() -> tuple[AdapterSnapshot, ...]:
@@ -710,7 +721,7 @@ def _windows_adapters() -> tuple[AdapterSnapshot, ...]:
             ("luid", ctypes.c_ulonglong),
         ]
 
-    iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+    iphlpapi = _iphlpapi()
     size = wintypes.ULONG(15_000)
     for _ in range(3):
         buffer = ctypes.create_string_buffer(size.value)
@@ -868,7 +879,7 @@ def _windows_adapter_is_physical(interface_index: int, kind: str, has_mac: bool)
     row = IfRow2()
     row.interface_index = interface_index
     try:
-        result = ctypes.WinDLL("iphlpapi", use_last_error=True).GetIfEntry2(ctypes.byref(row))
+        result = _iphlpapi().GetIfEntry2(ctypes.byref(row))
     except (AttributeError, OSError):
         return False
     if result != 0:
@@ -920,7 +931,7 @@ def _windows_default_route_metrics() -> dict[int, int]:
             )
         ]
 
-    iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+    iphlpapi = _iphlpapi()
     size = wintypes.ULONG(0)
     result = iphlpapi.GetIpForwardTable(None, ctypes.byref(size), False)
     if result not in {0, error_insufficient_buffer}:

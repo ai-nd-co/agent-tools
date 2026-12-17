@@ -783,6 +783,8 @@ python -m pip install -e ".[computer]" pytest
 python -m pytest -m desktop
 ```
 
+To run one of them by node ID, keep `-m desktop`: without it the default deselection collects nothing.
+
 Two other real-desktop tests run in the normal suite but adapt to missing capabilities. The OCR
 test checks its Russian line only when the Russian Windows language pack is installed (English
 is always checked). The capture-profile test skips on a display that cannot hold a 1400x900

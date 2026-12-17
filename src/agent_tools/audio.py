@@ -24,7 +24,8 @@ def concat_audio(chunks: list[np.ndarray]) -> np.ndarray:
 
 def pcm16_bytes(audio: np.ndarray) -> bytes:
     normalized = normalize_audio(audio)
-    return (normalized * 32767.0).astype(np.int16).tobytes()
+    data: bytes = (normalized * 32767.0).astype(np.int16).tobytes()
+    return data
 
 
 def wav_bytes(audio: np.ndarray, sample_rate: int = KOKORO_SAMPLE_RATE) -> bytes:

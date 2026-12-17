@@ -886,7 +886,8 @@ def _load_jsonl_rows(path: Path, warnings: list[str], label: str) -> list[dict[s
 def _find_codex_session_meta(rows: list[dict[str, Any]]) -> dict[str, Any]:
     for row in rows:
         if row.get("type") == "session_meta" and isinstance(row.get("payload"), dict):
-            return row["payload"]
+            payload: dict[str, Any] = row["payload"]
+            return payload
     return {}
 
 

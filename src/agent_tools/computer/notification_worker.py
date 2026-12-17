@@ -77,8 +77,8 @@ def main() -> int:
         message = _bounded(payload.get("message"), 200)
         if not title or not message:
             return 2
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
         user32.CreateWindowExW.restype = wintypes.HWND
         hwnd = int(
             user32.CreateWindowExW(
@@ -178,7 +178,7 @@ def _owner_alive(payload: dict[str, object]) -> bool:
     process_started = owner.get("processStarted")
     if type(pid) is not int or type(process_started) is not int or pid <= 0:
         return False
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
     kernel32.OpenProcess.argtypes = (
         wintypes.DWORD,
         wintypes.BOOL,
@@ -249,7 +249,7 @@ def _actions_disabled(payload: dict[str, object]) -> bool:
 
 
 def _try_acquire_worker_mutex() -> int:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
     kernel32.CreateMutexW.argtypes = (
         wintypes.LPVOID,
         wintypes.BOOL,
@@ -270,7 +270,7 @@ def _try_acquire_worker_mutex() -> int:
 
 
 def _release_worker_mutex(handle: int) -> None:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
     kernel32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
     kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     try:

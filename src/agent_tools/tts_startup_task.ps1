@@ -12,6 +12,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$env:PSModulePath=Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\WindowsPowerShell\v1.0\Modules'
 $description = "ai-nd-co-agent-tools-tts:$Fingerprint"
 $mutexName = "Local\ai-nd-co-agent-tools-tts-startup"
 $mutex = [Threading.Mutex]::new($false, $mutexName)

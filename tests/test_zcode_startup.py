@@ -214,14 +214,15 @@ _MODULE_PATH_RESET = (
 
 @pytest.mark.parametrize("helper", [
     "zcode_producer_startup.ps1", "zcode_startup_launch.ps1", "zcode_startup_task.ps1",
+    "zcode_startup_protection.ps1", "tts_startup_task.ps1",
 ])
 def test_startup_helpers_reset_module_path_before_any_command(helper):
     # A PowerShell 7 ancestor hands Windows PowerShell its own module path; module cmdlets such
     # as Get-FileHash and ConvertTo-Json then resolve to incompatible PowerShell 7 modules.
     root = Path(__file__).resolve().parents[1]
     source = (root / "src/agent_tools" / helper).read_text(encoding="utf-8")
-    body = source.split("\n)\n", 1)[1].splitlines()
-    assert body[0].replace(" ", "") == "$ErrorActionPreference='Stop'"
+    body = [line for line in source.split("\n)\n", 1)[1].splitlines() if line.strip()]
+    assert body[0].replace(" ", "").replace('"', "'") == "$ErrorActionPreference='Stop'"
     assert body[1] == _MODULE_PATH_RESET
 
 
@@ -236,7 +237,7 @@ def test_producer_helper_survives_a_powershell_7_module_path(tmp_path):
     modules = Path(pwsh).resolve().parent / "Modules" if pwsh else None
     if modules is None or not (modules / "Microsoft.PowerShell.Utility").is_dir():
         pytest.skip("PowerShell 7 and its Utility module are not installed")
-    if not getattr(ctypes, "windll").shell32.IsUserAnAdmin():
+    if not ctypes.windll.shell32.IsUserAnAdmin():
         pytest.skip("the producer helper requires an elevated owner token")
     root = Path(__file__).resolve().parents[1]
     # Force the PowerShell 7 module path whatever shell launched pytest; the fixture hashes with

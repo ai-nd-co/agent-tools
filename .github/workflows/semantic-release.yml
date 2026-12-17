@@ -92,15 +92,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # Exact versions: unpinned npx resolved conventional-changelog-conventionalcommits 10.x next to
+        # release-notes-generator 14 (conventional-changelog-writer 8), and every release failed with
+        # "Missing helper ... requires conventional-changelog-writer@9" (run 50064708501).
         run: |
           npx -y \
-            -p semantic-release \
-            -p @semantic-release/commit-analyzer \
-            -p @semantic-release/release-notes-generator \
-            -p @semantic-release/changelog \
-            -p @semantic-release/exec \
-            -p @semantic-release/git \
-            -p conventional-changelog-conventionalcommits \
+            -p semantic-release@24.2.9 \
+            -p @semantic-release/commit-analyzer@13.0.1 \
+            -p @semantic-release/release-notes-generator@14.1.1 \
+            -p @semantic-release/changelog@6.0.3 \
+            -p @semantic-release/exec@7.1.0 \
+            -p @semantic-release/git@10.0.1 \
+            -p conventional-changelog-conventionalcommits@9.3.1 \
             semantic-release
 
       - name: Detect new release tag

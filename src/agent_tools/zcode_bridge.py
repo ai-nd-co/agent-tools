@@ -70,7 +70,8 @@ CLIENT_SCHEMA = "ai-nd-co.agent-tools.zcode-bridge/v1"
 # ZCode CLI versions whose Desktop relay contract this bridge has been verified against. The bridge
 # authenticates to the relay as a V1 external-relay terminal (pass_hash challenge). ZCode Desktop
 # 4.0.0 (CLI 0.18.0) replaced that with a token-based relay V2 and deletes the V1 pairing on start,
-# so 0.18.x cannot be admitted by adding it here: it needs a relay V2 terminal client first.
+# so 0.18.x cannot be admitted by adding it here: it needs a relay V2 terminal client first. The
+# version also reaches Vox in bridge.ready, and Vox accepts only its own pinned version.
 SUPPORTED_ZCODE_VERSIONS = frozenset({"0.16.5"})
 _ZCODE_VERSION_RE = re.compile(r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$")
 EXPECTED_CONVERSATION_PROTOCOL = 3
@@ -553,7 +554,13 @@ def _installed_zcode_version(zcode_cli: Path) -> str:
             "The installed ZCode version response is invalid.",
             f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
         ) from exc
-    if result.returncode != 0 or result.stderr or version not in SUPPORTED_ZCODE_VERSIONS:
+    if result.returncode != 0 or result.stderr:
+        raise BridgeError(
+            "zcode_version_unavailable",
+            "The installed ZCode CLI did not report its version cleanly.",
+            f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
+        )
+    if version not in SUPPORTED_ZCODE_VERSIONS:
         installed = version if _ZCODE_VERSION_RE.fullmatch(version) else "unrecognized"
         raise BridgeError(
             "zcode_version_mismatch",

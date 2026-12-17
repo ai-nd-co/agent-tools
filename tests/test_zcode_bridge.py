@@ -1408,7 +1408,18 @@ def test_discovery_marks_its_catalog_reads_read_only(tmp_path: Path) -> None:
     assert flags[-2:] == [("listTasks", False), ("listPinnedTasks", False)]
 
 
-def test_incomplete_discovery_forgets_targets_desktop_may_have_rerouted(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "pinned_failure",
+    [
+        relay.ZCodeRelayError("channel_read_timeout"),
+        relay.ZCodeRelayError("relay_operation_timeout"),
+        relay.ZCodeRelayError("remote_error"),
+        BridgeError("catalog_scope_conflict", "conflict", "resolve"),
+    ],
+)
+def test_incomplete_discovery_forgets_targets_desktop_may_have_rerouted(
+    tmp_path: Path, pinned_failure: Exception
+) -> None:
     # listTasks succeeds (Desktop now routes "known" to B), listPinnedTasks times out, so the
     # bridge never recorded B. It must not keep authorizing "known" under its old binding.
     other = tmp_path / "other"
@@ -1435,7 +1446,7 @@ def test_incomplete_discovery_forgets_targets_desktop_may_have_rerouted(tmp_path
                 return [{"taskId": "known", "workspacePath": str(other)}]
             if method == "listPinnedTasks":
                 if pinned_times_out:
-                    raise relay.ZCodeRelayError("channel_read_timeout")
+                    raise pinned_failure
                 return []
             if method == "sendPrompt":
                 return {"accepted": True}
@@ -1445,12 +1456,13 @@ def test_incomplete_discovery_forgets_targets_desktop_may_have_rerouted(tmp_path
     with pytest.raises(BridgeError):
         controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "unknown"}, 5)
     assert not controller._known_task_ids and not controller._task_workspaces
+    assert not controller._known_session_ids
     assert controller._fatal is None
     # The next id-only prompt must re-establish "known" from a complete catalog first.
     pinned_times_out = False
     methods.clear()
     controller.call(1, "zcode-task", "sendPrompt", {"taskId": "known", "content": "hi"}, 5)
-    assert methods[:2] == ["listTasks", "listPinnedTasks"]
+    assert methods == ["listTasks", "listPinnedTasks", "sendPrompt"]
     assert controller._task_workspaces["known"]["workspacePath"] == str(other)
 
 

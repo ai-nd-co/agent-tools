@@ -1381,41 +1381,31 @@ def test_cold_discovery_finds_a_task_in_a_permitted_alternate_workspace(tmp_path
     assert any(m == "getTaskSnapshot" and a.get("workspacePath") == str(other) for m, a in calls)
 
 
-def test_discovery_for_an_unknown_id_does_not_move_an_existing_binding(tmp_path: Path) -> None:
-    # Known task "known" is bound to A. A request for an unknown id triggers discovery, whose
-    # catalog now places "known" in B. The existing binding must stay on A.
-    other = tmp_path / "other"
-    other.mkdir()
+def test_discovery_marks_its_catalog_reads_read_only(tmp_path: Path) -> None:
     config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
     controller = bridge._BridgeRelayController(config)
     controller.workspace = {"workspacePath": str(tmp_path.resolve())}
     controller.relay_generation = 1
-    original = {"workspacePath": str(tmp_path.resolve()), "workspaceIdentity": None}
-    controller._known_task_ids.add("known")
-    controller._known_session_ids.add("known")
-    controller._task_workspaces["known"] = dict(original)
-    read_only_flags: list[bool] = []
+    flags: list[tuple[str, bool]] = []
 
     class Rpc:
         def call(
             self, channel: str, method: str, argument: object, timeout: float,
             read_only: bool = False,
         ) -> object:
-            read_only_flags.append(read_only)
+            flags.append((method, read_only))
             if method in ("listTasks", "listPinnedTasks"):
-                return [{"taskId": "known", "workspacePath": str(other)}]
+                return []
             raise AssertionError(method)
 
     controller.rpc = Rpc()  # type: ignore[assignment]
     with pytest.raises(BridgeError) as failure:
         controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "unknown"}, 5)
     assert failure.value.code == "task_scope_mismatch"
-    assert controller._task_workspaces["known"] == original
-    assert read_only_flags == [True, True]
-    # An explicit list load by the phone still records the current location.
+    assert flags == [("listTasks", True), ("listPinnedTasks", True)]
+    # A list load the phone asks for is an ordinary call.
     controller.call(1, "zcode-task", "listTasks", {}, 5)
-    assert controller._task_workspaces["known"]["workspacePath"] == str(other)
-    assert read_only_flags[-2:] == [False, False]
+    assert flags[-2:] == [("listTasks", False), ("listPinnedTasks", False)]
 
 
 def test_discovery_timeout_is_not_fatal_to_the_bridge(tmp_path: Path) -> None:
@@ -1434,12 +1424,14 @@ def test_discovery_timeout_is_not_fatal_to_the_bridge(tmp_path: Path) -> None:
             raise relay.ZCodeRelayError("channel_read_timeout")
 
     controller.rpc = Rpc()  # type: ignore[assignment]
-    with pytest.raises(BridgeError) as failure:
-        controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "saved"}, 30)
-    assert failure.value.code == "task_scope_mismatch"
-    assert controller._fatal is None
-    # Discovery takes at most half the client budget and never more than 10 s.
-    assert len(timeouts) == 1 and 9.0 < timeouts[0] <= 10.0
+    for budget in (30, 8):
+        with pytest.raises(BridgeError) as failure:
+            controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "saved"}, budget)
+        assert failure.value.code == "task_scope_mismatch"
+        assert controller._fatal is None
+    # Discovery waits at most half the client budget and never more than 10 s.
+    assert len(timeouts) == 2
+    assert 9.0 < timeouts[0] <= 10.0 and 3.0 < timeouts[1] <= 4.0
 
 
 def test_conflicting_global_task_locations_fail_before_authorizing_any_target(

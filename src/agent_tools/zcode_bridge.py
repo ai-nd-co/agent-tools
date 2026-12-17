@@ -1599,9 +1599,9 @@ class _BridgeRelayController:
                     "Use the latest bridge generation and retry only if the operation is safe.",
                 )
         started_at = time.monotonic()
-        # Cap the one-shot catalog warm-up at half the client budget (at most 10 s) so the
-        # operation keeps time of its own, then charge its real cost against the remaining
-        # budget rather than replenishing it.
+        # Cap the one-shot catalog warm-up's response wait at half the client budget (at most
+        # 10 s) so the operation keeps time of its own, then charge its real cost (send time
+        # included) against the remaining budget rather than replenishing it.
         self._ensure_target_discovered(
             generation, channel, method, argument,
             min(timeout / 2, _DISCOVERY_TIMEOUT_SECONDS),
@@ -1711,9 +1711,7 @@ class _BridgeRelayController:
                     scopes[task_id] = workspace
                 result = list(unique.values())
             with self._lock:
-                self._record_authorized_result(
-                    channel, method, result, scoped_argument, preserve_bindings=discovery
-                )
+                self._record_authorized_result(channel, method, result, scoped_argument)
             return result
         except ZCodeRelayError as exc:
             raise BridgeError(
@@ -1961,8 +1959,7 @@ class _BridgeRelayController:
         # discover a task in a permitted ALTERNATE local workspace; the empty catalog lists and
         # records every local workspace. The caller's own request is still workspace-scoped by
         # the unchanged scope check afterwards, and foreign results remain unauthorized.
-        # Discovery is a read: a timeout must not retire the relay generation, and it only adds
-        # ids, never moving a binding an earlier list established (see _record_authorized_result).
+        # Discovery is a catalog read: its timeout must not retire the relay generation.
         try:
             self.call(generation, "zcode-task", "listTasks", {}, timeout, discovery=True)
         except BridgeError:
@@ -2024,16 +2021,11 @@ class _BridgeRelayController:
                     "List or create the session through this bridge before using its ID.",
                 )
     def _record_authorized_result(
-        self,
-        channel: str,
-        operation: str,
-        result: object,
-        argument: object = None,
-        *,
-        preserve_bindings: bool = False,
+        self, channel: str, operation: str, result: object, argument: object = None
     ) -> None:
-        # preserve_bindings: an implicit discovery refresh triggered by some other id may add
-        # new ids but must not move an id the bridge already bound to a workspace.
+        # Bindings follow the latest catalog, discovery included: Desktop's own listTasks
+        # remembers each task's workspace and routes id-only calls by it, so keeping an older
+        # binding here would make the bridge's scope check and Desktop's routing disagree.
         values: list[object] = []
         scoped_create = False
         if channel == "zcode-task" and operation == "listTasks" and isinstance(result, list):
@@ -2066,17 +2058,12 @@ class _BridgeRelayController:
             if isinstance(task_id, str) and _NAME_RE.fullmatch(task_id):
                 self._known_task_ids.add(task_id)
                 self._known_session_ids.add(task_id)
-                self._bind_workspace(task_id, selected_workspace, preserve_bindings)
+                if selected_workspace is not None:
+                    self._task_workspaces[task_id] = selected_workspace
             if isinstance(session_id, str) and _NAME_RE.fullmatch(session_id):
                 self._known_session_ids.add(session_id)
-                self._bind_workspace(session_id, selected_workspace, preserve_bindings)
-
-    def _bind_workspace(
-        self, target_id: str, workspace: dict[str, object] | None, preserve: bool
-    ) -> None:
-        if workspace is None or (preserve and target_id in self._task_workspaces):
-            return
-        self._task_workspaces[target_id] = workspace
+                if selected_workspace is not None:
+                    self._task_workspaces[session_id] = selected_workspace
 
     def _local_task_workspace(self, value: object) -> dict[str, object] | None:
         if not isinstance(value, Mapping):

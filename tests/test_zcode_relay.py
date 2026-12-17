@@ -551,6 +551,7 @@ def test_channel_read_timeout_keeps_the_generation_and_ignores_a_late_reply() ->
     with pytest.raises(ZCodeRelayError, match="channel_read_timeout"):
         client.call("zcode-task", "listTasks", {}, 0.01, read_only=True)
 
+    assert request_id not in client._pending
     assert protocol.degraded_code is None
     assert client._abort_error is None
     client._accept(encode_message([201, request_id], []))

@@ -896,8 +896,9 @@ class ChannelRpcClient:
                     raise pending.error
                 return pending.result
             if read_only:
-                # A read changes nothing remotely, so its unknown outcome needs no retirement:
-                # the pending entry is gone and _accept ignores a late reply to its id.
+                # A catalog read has no outcome to protect, so a timeout needs no retirement: the
+                # pending entry is gone and _accept ignores a late reply to its id. Only pass
+                # read_only for calls whose late execution is harmless.
                 raise ZCodeRelayError("channel_read_timeout")
             # A cancellation would itself be ambiguous and leave a replayable
             # mutation. Retire the whole ordered generation before publishing an

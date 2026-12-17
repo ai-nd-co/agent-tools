@@ -40,9 +40,9 @@ jobs:
           "winrt-Windows.Globalization>=3.2.1" "winrt-Windows.Graphics.Imaging>=3.2.1"
           "winrt-Windows.Media.Ocr>=3.2.1"
 
-      # `desktop` tests need an interactive owner desktop; README "Desktop integration tests".
+      # `desktop` tests are deselected by default (pyproject addopts); README "Desktop integration tests".
       - name: Run tests
-        run: python -m pytest -q -m "not desktop"
+        run: python -m pytest -q
 
       # Lint and type checks still run when tests fail, so every failure shows on one run.
       - name: Run lint

@@ -120,7 +120,7 @@ _ALLOWED_EVENTS = frozenset(
     }
 )
 _ALLOWED_V4_COMMANDS = frozenset({"cancelBackgroundWork", "sendText", "stop"})
-_SUBSCRIPTION_DISCOVERY_TIMEOUT_SECONDS = 30.0
+_DISCOVERY_TIMEOUT_SECONDS = 10.0
 _TASK_ID_OPERATIONS = frozenset(
     {
         ("zcode-task", "renameTask"),
@@ -546,6 +546,12 @@ def _installed_zcode_version(zcode_cli: Path) -> str:
             "The installed ZCode version could not be verified.",
             f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
         ) from exc
+    if result.returncode != 0 or result.stderr:
+        raise BridgeError(
+            "zcode_version_unavailable",
+            "The installed ZCode CLI did not report its version cleanly.",
+            f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
+        )
     try:
         version = result.stdout.decode("ascii", errors="strict").strip()
     except UnicodeError as exc:
@@ -554,12 +560,6 @@ def _installed_zcode_version(zcode_cli: Path) -> str:
             "The installed ZCode version response is invalid.",
             f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
         ) from exc
-    if result.returncode != 0 or result.stderr:
-        raise BridgeError(
-            "zcode_version_unavailable",
-            "The installed ZCode CLI did not report its version cleanly.",
-            f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
-        )
     if version not in SUPPORTED_ZCODE_VERSIONS:
         installed = version if _ZCODE_VERSION_RE.fullmatch(version) else "unrecognized"
         raise BridgeError(
@@ -1574,7 +1574,14 @@ class _BridgeRelayController:
             raise
 
     def call(
-        self, generation: int, channel: str, method: str, argument: object, timeout: float
+        self,
+        generation: int,
+        channel: str,
+        method: str,
+        argument: object,
+        timeout: float,
+        *,
+        discovery: bool = False,
     ) -> object:
         with self._lock:
             if self._fatal:
@@ -1592,11 +1599,12 @@ class _BridgeRelayController:
                     "Use the latest bridge generation and retry only if the operation is safe.",
                 )
         started_at = time.monotonic()
-        # Cap the one-shot catalog warm-up so it cannot consume the whole client budget, then
-        # charge its real cost against the remaining budget rather than replenishing it.
+        # Cap the one-shot catalog warm-up at half the client budget (at most 10 s) so the
+        # operation keeps time of its own, then charge its real cost against the remaining
+        # budget rather than replenishing it.
         self._ensure_target_discovered(
             generation, channel, method, argument,
-            min(timeout, _SUBSCRIPTION_DISCOVERY_TIMEOUT_SECONDS),
+            min(timeout / 2, _DISCOVERY_TIMEOUT_SECONDS),
         )
         timeout = timeout - (time.monotonic() - started_at)
         if timeout <= 0:
@@ -1646,7 +1654,7 @@ class _BridgeRelayController:
                     ) from error
                 return {"path": str(selected), "entries": directories}
             started_at = time.monotonic()
-            result = rpc.call(channel, method, scoped_argument, timeout)
+            result = rpc.call(channel, method, scoped_argument, timeout, read_only=discovery)
             if (channel, method) == ("zcode-task", "getTaskSnapshot"):
                 remaining = timeout - (time.monotonic() - started_at)
                 if remaining <= 0:
@@ -1674,7 +1682,9 @@ class _BridgeRelayController:
                 remaining = timeout - (time.monotonic() - started_at)
                 if remaining <= 0:
                     raise ZCodeRelayError("relay_operation_timeout")
-                pinned = rpc.call(channel, "listPinnedTasks", scoped_argument, remaining)
+                pinned = rpc.call(
+                    channel, "listPinnedTasks", scoped_argument, remaining, read_only=discovery
+                )
                 if not isinstance(pinned, list):
                     raise BridgeError(
                         "catalog_schema_invalid", "The pinned task catalog was invalid.",
@@ -1701,7 +1711,9 @@ class _BridgeRelayController:
                     scopes[task_id] = workspace
                 result = list(unique.values())
             with self._lock:
-                self._record_authorized_result(channel, method, result, scoped_argument)
+                self._record_authorized_result(
+                    channel, method, result, scoped_argument, preserve_bindings=discovery
+                )
             return result
         except ZCodeRelayError as exc:
             raise BridgeError(
@@ -1721,7 +1733,7 @@ class _BridgeRelayController:
         # A saved-conversation reconcile subscribes (onDynamicSessionEvent/onDynamicTaskEvent)
         # before any call, so listen must rediscover an undiscovered id exactly as call does.
         self._ensure_target_discovered(
-            generation, channel, event, argument, _SUBSCRIPTION_DISCOVERY_TIMEOUT_SECONDS
+            generation, channel, event, argument, _DISCOVERY_TIMEOUT_SECONDS
         )
         with self._lock:
             if self._fatal:
@@ -1949,8 +1961,10 @@ class _BridgeRelayController:
         # discover a task in a permitted ALTERNATE local workspace; the empty catalog lists and
         # records every local workspace. The caller's own request is still workspace-scoped by
         # the unchanged scope check afterwards, and foreign results remain unauthorized.
+        # Discovery is a read: a timeout must not retire the relay generation, and it only adds
+        # ids, never moving a binding an earlier list established (see _record_authorized_result).
         try:
-            self.call(generation, "zcode-task", "listTasks", {}, timeout)
+            self.call(generation, "zcode-task", "listTasks", {}, timeout, discovery=True)
         except BridgeError:
             pass
 
@@ -2010,8 +2024,16 @@ class _BridgeRelayController:
                     "List or create the session through this bridge before using its ID.",
                 )
     def _record_authorized_result(
-        self, channel: str, operation: str, result: object, argument: object = None
+        self,
+        channel: str,
+        operation: str,
+        result: object,
+        argument: object = None,
+        *,
+        preserve_bindings: bool = False,
     ) -> None:
+        # preserve_bindings: an implicit discovery refresh triggered by some other id may add
+        # new ids but must not move an id the bridge already bound to a workspace.
         values: list[object] = []
         scoped_create = False
         if channel == "zcode-task" and operation == "listTasks" and isinstance(result, list):
@@ -2044,12 +2066,17 @@ class _BridgeRelayController:
             if isinstance(task_id, str) and _NAME_RE.fullmatch(task_id):
                 self._known_task_ids.add(task_id)
                 self._known_session_ids.add(task_id)
-                if selected_workspace is not None:
-                    self._task_workspaces[task_id] = selected_workspace
+                self._bind_workspace(task_id, selected_workspace, preserve_bindings)
             if isinstance(session_id, str) and _NAME_RE.fullmatch(session_id):
                 self._known_session_ids.add(session_id)
-                if selected_workspace is not None:
-                    self._task_workspaces[session_id] = selected_workspace
+                self._bind_workspace(session_id, selected_workspace, preserve_bindings)
+
+    def _bind_workspace(
+        self, target_id: str, workspace: dict[str, object] | None, preserve: bool
+    ) -> None:
+        if workspace is None or (preserve and target_id in self._task_workspaces):
+            return
+        self._task_workspaces[target_id] = workspace
 
     def _local_task_workspace(self, value: object) -> dict[str, object] | None:
         if not isinstance(value, Mapping):

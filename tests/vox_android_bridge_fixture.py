@@ -101,7 +101,7 @@ def main() -> None:
         })).start()
 
     class RpcPeer:
-        def call(self, channel, method, argument, timeout):
+        def call(self, channel, method, argument, timeout, read_only=False):
             counts[f"{channel}/{method}"] += 1
             (args.state / "ledger.json").write_text(json.dumps(dict(counts)), encoding="utf-8")
             if method == "listTasks":

@@ -3,19 +3,20 @@
 # nothing installed at run time.
 #
 # Delivery as the org's other images: the office cluster pulls this image by DIGEST, and its use is a PR in
-# k3s-gpu-cluster that pins the digest this run prints. Feature branches publish too, tagged by commit, so a cluster PR
-# can pin an image before the package merge.
+# k3s-gpu-cluster that pins the digest this run prints. Feature and draft branches publish too, tagged by commit, so a
+# cluster PR can pin an image before the package merge (only a branch that touches this image's paths builds); :main
+# comes only from refs/heads/main.
 #
 # GitHub-hosted runner on purpose (public repository, no cluster access needed). The base is ~2.6 GB compressed and the
 # baked Python stack ~5 GB (torch and its CUDA wheels), so unused runner toolchains are removed first and the build stops
 # early if Docker has less than 25 GB free.
-# GHCR makes a new package private: after the first push, set ghcr.io/ai-nd-co/agent-tools-lora-train to public (as the
-# other agent-tools images) or give the cluster Job a pull secret.
+# The package stays private (GHCR's default for a new one, as the vllm-llmcompressor image): the cluster Job pulls it
+# with the existing read-only pull Secret prosell-lora-train-ghcr-pull in namespace prosell-lora-train.
 name: lora-train image
 
 on:
   push:
-    branches: ['main', 'feat/**']
+    branches: ['main', 'feat/**', 'draft/**']
     paths:
       - 'docker/lora-train/**'
       - '.github/workflows/lora-train-image.yml'
@@ -56,15 +57,22 @@ jobs:
           echo "TAG=$tag" >> "$GITHUB_ENV"
           docker build -f docker/lora-train/Dockerfile -t "$IMAGE:$tag" .
 
-      # No GPU on the runner: the smoke proves the stack and the compiler, not CUDA. With no network and as the Job's uid
-      # (65532, read-only root): the pinned versions are installed, gcc builds a Python 3.12 extension that python3
-      # imports (what Triton does for its launchers), and Triton finds that compiler.
+      # No GPU on the runner: the smoke proves the stack and the compilers, not CUDA. With no network, as the image's
+      # own user (65532, the Job's), on a read-only root with an exec /tmp (as the Job's PVC): the pinned versions are
+      # installed, gcc builds a Python 3.12 extension that python3 imports (what Triton does for its launchers), Triton
+      # finds that compiler, and torch.compile (Inductor, C++ on CPU) compiles and matches eager.
       - name: Smoke
         run: |
           set -euo pipefail
-          docker run --rm --network none --user 65532:65532 --read-only --tmpfs /tmp -e HOME=/tmp -e LD_LIBRARY_PATH= \
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,exec,nosuid,size=2g \
+            -e HOME=/tmp -e USER=lora-train -e LOGNAME=lora-train -e LD_LIBRARY_PATH= \
+            -e TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor -e TRITON_CACHE_DIR=/tmp/triton \
             --entrypoint /bin/sh "$IMAGE:$TAG" -c '
           set -eu
+          [ "$(id -u)" = 65532 ] || { echo "runs as uid $(id -u), not 65532"; exit 1; }
+          gcc --version | head -1
+          g++ --version | head -1
+          python3 -VV
           python3 -c "
           import importlib.metadata as m
           want = {\"torch\": \"2.9.1+cu128\", \"transformers\": \"4.57.6\", \"peft\": \"0.18.1\", \"triton\": \"3.5.1\", \"liger-kernel\": \"0.6.4\", \"accelerate\": \"1.12.0\"}
@@ -72,13 +80,21 @@ jobs:
           assert got == want, got
           import torch, transformers, peft, liger_kernel
           from liger_kernel.transformers import apply_liger_kernel_to_gemma3_text
-          print(\"ok\", got)"
+          print(\"ok\", got, \"cuda\", torch.version.cuda)"
           cd /tmp
           printf "%s\n" "#include <Python.h>" "static struct PyModuleDef D = {PyModuleDef_HEAD_INIT, \"stub\", 0, -1, 0};" \
             "PyMODINIT_FUNC PyInit_stub(void) { return PyModule_Create(&D); }" > stub.c
           gcc stub.c -O2 -shared -fPIC -I/usr/include/python3.12 -o stub.so
           python3 -c "import sys; sys.path.insert(0, \"/tmp\"); import stub; print(\"python extension built and imported\")"
           python3 -c "import shutil; cc = shutil.which(\"gcc\") or shutil.which(\"cc\"); assert cc, \"no C compiler on PATH\"; print(\"cc\", cc)"
+          python3 -c "
+          import torch
+          def f(x):
+              return torch.nn.functional.gelu(x * 2.0 + 1.0).sum(dim=-1)
+          x = torch.randn(64, 128)
+          g = torch.compile(f, backend=\"inductor\", fullgraph=True)
+          torch.testing.assert_close(g(x), f(x))
+          print(\"torch.compile (inductor, cpu) ok\")"
           '
 
       - name: Log in to GHCR

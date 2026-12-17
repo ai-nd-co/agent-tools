@@ -4,26 +4,33 @@
 # torch.compile run; the plain image fails with "Failed to find C compiler") and run 38's whole Python stack baked in
 # (requirements.lock: torch 2.9.1+cu128, transformers 4.57.6, peft 0.18.1, triton 3.5.1, liger-kernel 0.6.4, each by
 # version and wheel sha256). Nothing is installed at run time (office-k3s's rule): the Job points PYTHONPATH at
-# /opt/lora-py instead of run.sh's pip step onto the PVC.
+# /opt/lora-py instead of run.sh's pip step onto the PVC. g++ too: Inductor's CPU code (and the workflow's CPU
+# torch.compile smoke) is C++.
 #
 # apt reads Ubuntu's archive as of a fixed snapshot (snapshot.ubuntu.com, apt's --snapshot), so a rebuild gets the same
 # gcc and headers; NVIDIA's CUDA apt source is set aside for that step (it has no snapshots, and no CUDA package changes:
 # the base holds libcublas and libnccl, and nothing here depends on them). pip itself is the pinned wheel run.sh uses.
 #
-# Use (k3s-gpu-cluster, a later PR): image <this>@sha256:...; PYTHONPATH=/opt/lora-py; unset LD_LIBRARY_PATH as run.sh
-# does (torch ships its own CUDA libraries); CC is gcc on PATH. No model is baked in.
+# Use (k3s-gpu-cluster, a later PR): image <this>@sha256:... with imagePullSecrets prosell-lora-train-ghcr-pull (the
+# package is private, as the vllm-llmcompressor image); PYTHONPATH=/opt/lora-py; unset LD_LIBRARY_PATH as run.sh does
+# (torch ships its own CUDA libraries); CC is gcc on PATH. No model is baked in. The base's python3.12 must not move
+# (the apt step fails if installing the headers would upgrade it), so the interpreter is the base's.
 FROM ghcr.io/ggml-org/llama.cpp:server-cuda12-b11783@sha256:1bacc872b168d2d10bfd8c220336f5a2cd464c07605936ec146ee5198832ffce
 
 ARG APT_SNAPSHOT=20261201T000000Z
 
 RUN set -eu; \
+    py_before="$(dpkg-query -W -f='${Version}' python3.12)"; \
     mkdir /tmp/apt-aside; \
     for f in /etc/apt/sources.list.d/*; do case "$f" in *ubuntu.sources) ;; *) mv "$f" /tmp/apt-aside/;; esac; done; \
     apt-get update --snapshot "$APT_SNAPSHOT"; \
-    apt-get install -y --no-install-recommends --snapshot "$APT_SNAPSHOT" gcc libc6-dev python3.12-dev; \
+    apt-get install -y --no-install-recommends --snapshot "$APT_SNAPSHOT" gcc g++ libc6-dev python3.12-dev; \
     mv /tmp/apt-aside/* /etc/apt/sources.list.d/ 2>/dev/null || true; rmdir /tmp/apt-aside; \
     rm -rf /var/lib/apt/lists/*; \
-    gcc --version | head -1; \
+    py_after="$(dpkg-query -W -f='${Version}' python3.12)"; \
+    echo "python3.12 $py_before -> $py_after"; \
+    [ "$py_before" = "$py_after" ] || { echo "the apt step moved the base's python3.12" >&2; exit 1; }; \
+    gcc --version | head -1; g++ --version | head -1; \
     test -f /usr/include/python3.12/Python.h
 
 COPY docker/lora-train/requirements.lock /tmp/requirements.lock
@@ -44,6 +51,9 @@ RUN set -eu; \
 print('torch', torch.__version__, 'transformers', transformers.__version__, 'peft', peft.__version__, 'triton', triton.__version__)"
 
 ENV PYTHONPATH=/opt/lora-py
+# The Job's uid (it sets runAsUser 65532 itself; this keeps any other use non-root). No passwd entry: the Job sets
+# USER/LOGNAME for torch's getpass lookup.
+USER 65532:65532
 # the Job runs its own command (/bin/sh /job/run.sh) as uid 65532 with a read-only root: no entrypoint of llama-server
 ENTRYPOINT []
 CMD ["/bin/bash"]

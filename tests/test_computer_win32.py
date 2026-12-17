@@ -1187,9 +1187,16 @@ def test_real_cli_screenshot_full_region_cleanup_and_input_invariants(
 def test_real_disposable_capture_profiles_metadata_mapping_and_geometry_drift(
     disposable_window, tmp_path: Path, capsys
 ) -> None:
+    import win32api
+    import win32con
     import win32gui
     from PIL import Image
 
+    if (
+        win32api.GetSystemMetrics(win32con.SM_CXMAXTRACK) < 1400
+        or win32api.GetSystemMetrics(win32con.SM_CYMAXTRACK) < 900
+    ):
+        pytest.skip("needs a display that can hold a 1400x900 window")
     hwnd = disposable_window["hwnd"]
     backend = Win32Backend()
     initial = backend.capture_native_geometry(hwnd)

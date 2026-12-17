@@ -40,11 +40,15 @@ jobs:
           "winrt-Windows.Globalization>=3.2.1" "winrt-Windows.Graphics.Imaging>=3.2.1"
           "winrt-Windows.Media.Ocr>=3.2.1"
 
+      # `desktop` tests need an interactive owner desktop; README "Desktop integration tests".
       - name: Run tests
-        run: python -m pytest -q
+        run: python -m pytest -q -m "not desktop"
 
+      # Lint and type checks still run when tests fail, so every failure shows on one run.
       - name: Run lint
+        if: ${{ !cancelled() }}
         run: python -m ruff check .
 
       - name: Run type checks
+        if: ${{ !cancelled() }}
         run: python -m mypy src

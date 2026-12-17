@@ -588,6 +588,12 @@ def test_cli_ocr_has_no_image_path_or_internal_grep_escape(capsys) -> None:
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows OCR integration")
 def test_real_windows_ocr_reads_synthetic_english_russian_paths_and_punctuation() -> None:
     pytest.importorskip("winrt.windows.media.ocr")
+    ocr_engine = ocr._load_windows_ocr_runtime()[0]
+    if not any(
+        language.language_tag.casefold().startswith("ru")
+        for language in ocr_engine.available_recognizer_languages
+    ):
+        pytest.skip("needs a Russian Windows OCR recognizer (the ru language pack)")
     image = Image.new("RGB", (1600, 900), "#0c0c0c")
     draw = ImageDraw.Draw(image)
     font = ImageFont.truetype("C:/Windows/Fonts/consola.ttf", 34)

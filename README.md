@@ -770,6 +770,22 @@ To reproduce locally:
 python scripts/benchmark_tts_cpu.py
 ```
 
+## Desktop integration tests
+
+Five UI Automation tests in `tests/test_computer_action_integration.py` drive real windows. They are
+marked `desktop` and CI skips them, because hosted Windows runners time out inside the 4-second
+UI Automation safety deadline. Run them by hand on the owner's Windows PC, in an unlocked
+interactive session, from the repository root:
+
+```powershell
+python -m pip install -e ".[computer]" pytest
+python -m pytest -m desktop
+```
+
+Two other real-desktop tests skip themselves when a capability is missing: Russian OCR needs the
+Russian Windows language pack, and the capture-profile test needs a display that can hold a
+1400x900 window.
+
 ## Troubleshooting
 
 - Missing `~/.codex/auth.json`: run `codex login`

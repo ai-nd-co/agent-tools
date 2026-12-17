@@ -87,6 +87,9 @@ include = [
 [tool.pytest.ini_options]
 addopts = "-q"
 testpaths = ["tests"]
+markers = [
+  "desktop: needs an interactive owner desktop (UI Automation); CI skips it, run by hand with -m desktop",
+]
 
 [tool.ruff]
 line-length = 100

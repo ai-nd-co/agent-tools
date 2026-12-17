@@ -7,11 +7,13 @@
 # /opt/lora-py instead of run.sh's pip step onto the PVC. g++ too: Inductor's CPU code (and the workflow's CPU
 # torch.compile smoke) is C++.
 #
-# apt reads Ubuntu's archive as of a fixed snapshot (snapshot.ubuntu.com, apt's --snapshot), so a rebuild gets the same
-# gcc and headers: the base's own apt date (its apt layer ran 2026-10-21 ~04:35Z), so the headers match the libraries the
-# base already has and nothing of the base is upgraded (the step fails if any installed package changes version).
-# NVIDIA's CUDA apt source is set aside for that step (it has no snapshots, and no CUDA package changes: the base holds
-# libcublas and libnccl, and nothing here depends on them). pip itself is the pinned wheel run.sh uses.
+# apt reads Ubuntu's archive as of fixed snapshots (snapshot.ubuntu.com), so a rebuild gets the same gcc and headers,
+# and nothing of the base is upgraded (the step fails if any installed package changes version). The base's packages come
+# from two dates: libc6 2.39-0ubuntu8.3 and zlib1g 1:1.3.dfsg-3.1ubuntu2.1 from its Ubuntu layer (2025-01-27), python3.12
+# 3.12.3-1ubuntu0.17 from llama.cpp's apt layer (2026-10-21 ~04:35Z). So both snapshots are sources, and libc6-dev,
+# libc-dev-bin and zlib1g-dev are pinned to the installed libc6 / zlib1g versions (a newer -dev would pull a newer libc6).
+# Every other source (NVIDIA's CUDA repo: no snapshots, and no CUDA package changes) is set aside for that step.
+# pip itself is the pinned wheel run.sh uses.
 #
 # Use (k3s-gpu-cluster, a later PR): image <this>@sha256:... with imagePullSecrets prosell-lora-train-ghcr-pull (the
 # package is private, as the vllm-llmcompressor image); PYTHONPATH=/opt/lora-py; unset LD_LIBRARY_PATH as run.sh does
@@ -19,19 +21,27 @@
 FROM ghcr.io/ggml-org/llama.cpp:server-cuda12-b11783@sha256:1bacc872b168d2d10bfd8c220336f5a2cd464c07605936ec146ee5198832ffce
 
 ARG APT_SNAPSHOT=20261021T040000Z
+ARG APT_SNAPSHOT_BASE=20250127T000000Z
 
 RUN set -eu; \
     dpkg-query -W -f='${Package}:${Architecture} ${Version}\n' | sort > /tmp/dpkg-before; \
-    mkdir /tmp/apt-aside; \
-    for f in /etc/apt/sources.list.d/*; do case "$f" in *ubuntu.sources) ;; *) mv "$f" /tmp/apt-aside/;; esac; done; \
-    apt-get update --snapshot "$APT_SNAPSHOT"; \
-    apt-get install -y --no-install-recommends --snapshot "$APT_SNAPSHOT" gcc g++ libc6-dev python3.12-dev; \
-    mv /tmp/apt-aside/* /etc/apt/sources.list.d/ 2>/dev/null || true; rmdir /tmp/apt-aside; \
+    libc="$(dpkg-query -W -f='${Version}' libc6)"; zlib="$(dpkg-query -W -f='${Version}' zlib1g)"; \
+    mkdir /tmp/apt-aside; mv /etc/apt/sources.list.d /tmp/apt-aside/; mkdir /etc/apt/sources.list.d; \
+    if [ -e /etc/apt/sources.list ]; then mv /etc/apt/sources.list /tmp/apt-aside/; fi; \
+    printf '%s\n' 'Types: deb' \
+      "URIs: https://snapshot.ubuntu.com/ubuntu/$APT_SNAPSHOT/ https://snapshot.ubuntu.com/ubuntu/$APT_SNAPSHOT_BASE/" \
+      'Suites: noble noble-updates noble-security' 'Components: main' \
+      'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' > /etc/apt/sources.list.d/snapshot.sources; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends gcc g++ python3.12-dev \
+      "libc6-dev=$libc" "libc-dev-bin=$libc" "zlib1g-dev=$zlib"; \
+    rm -r /etc/apt/sources.list.d; mv /tmp/apt-aside/sources.list.d /etc/apt/; \
+    if [ -e /tmp/apt-aside/sources.list ]; then mv /tmp/apt-aside/sources.list /etc/apt/; fi; rmdir /tmp/apt-aside; \
     rm -rf /var/lib/apt/lists/*; \
     dpkg-query -W -f='${Package}:${Architecture} ${Version}\n' | sort > /tmp/dpkg-after; \
     changed="$(comm -23 /tmp/dpkg-before /tmp/dpkg-after)"; rm -f /tmp/dpkg-before /tmp/dpkg-after; \
     [ -z "$changed" ] || { echo "the apt step changed base packages:" >&2; echo "$changed" >&2; exit 1; }; \
-    echo "base packages unchanged; python3.12 $(dpkg-query -W -f='${Version}' python3.12)"; \
+    echo "base packages unchanged; libc6 $libc, zlib1g $zlib, python3.12 $(dpkg-query -W -f='${Version}' python3.12)"; \
     gcc --version | head -1; g++ --version | head -1; \
     test -f /usr/include/python3.12/Python.h
 

@@ -339,7 +339,19 @@ def test_persisted_relay_identity_loads_v1_pairing(tmp_path: Path) -> None:
     )
 
     identity = relay.load_persisted_relay_identity(tmp_path)
-    assert (identity.device_sid, identity.device_mid) == ("sid-fixture", "mid-fixture")
+    assert (identity.device_sid, identity.device_mid, identity.pass_hash) == (
+        "sid-fixture", "mid-fixture", "pass-fixture"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+def test_persisted_relay_identity_requires_a_real_v2_record_to_name_migration(
+    tmp_path: Path,
+) -> None:
+    _write_pair_store(tmp_path, {"webRemoteControlRelayV2Device": {}}, {})
+
+    with pytest.raises(ZCodeRelayError, match="relay_pair_incomplete"):
+        relay.load_persisted_relay_identity(tmp_path)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
@@ -357,7 +369,7 @@ def test_persisted_relay_identity_names_the_relay_v2_migration(tmp_path: Path) -
         {},
     )
 
-    with pytest.raises(ZCodeRelayError, match="relay_pair_v2_unsupported"):
+    with pytest.raises(ZCodeRelayError, match="relay_pair_migrated"):
         relay.load_persisted_relay_identity(tmp_path)
 
 

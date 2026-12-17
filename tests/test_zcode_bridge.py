@@ -271,6 +271,31 @@ def test_prepare_does_not_echo_an_unrecognized_zcode_version(
     assert "ZCode CLI unrecognized " in str(failure.value)
 
 
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "returncode"),
+    [(b"0.16.5\n", b"warning\n", 0), (b"0.16.5\n", b"", 1)],
+)
+def test_prepare_reports_an_unclean_version_probe_as_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: bytes,
+    stderr: bytes,
+    returncode: int,
+) -> None:
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, stdout)
+    monkeypatch.setattr(
+        bridge,
+        "_bounded_subprocess",
+        lambda _command, timeout: SimpleNamespace(
+            stdout=stdout, stderr=stderr, returncode=returncode
+        ),
+    )
+
+    with pytest.raises(BridgeError) as failure:
+        bridge._installed_zcode_version(zcode)
+    assert failure.value.code == "zcode_version_unavailable"
+
+
 @pytest.mark.parametrize(("version", "admitted"), [("0.16.5", True), ("0.18.0", False)])
 def test_config_load_admits_only_verified_zcode_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, admitted: bool

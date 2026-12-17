@@ -786,7 +786,9 @@ python -m pytest -m desktop
 Two other real-desktop tests run in the normal suite but adapt to missing capabilities. The OCR
 test checks its Russian line only when the Russian Windows language pack is installed (English
 is always checked). The capture-profile test skips on a display that cannot hold a 1400x900
-window. A full check on the owner's PC is `python -m pytest` followed by `python -m pytest -m desktop`.
+window. A full check on the owner's PC is `python -m pytest` followed by `python -m pytest -m desktop`,
+both from an elevated (High-integrity) interactive session: the ZCode producer tests in
+`tests/test_zcode_startup.py` require one, as the producer helper itself does.
 
 ## Troubleshooting
 

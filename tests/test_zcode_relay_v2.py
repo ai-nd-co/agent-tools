@@ -1098,13 +1098,72 @@ def test_only_the_v2_loader_admits_read_grants(
 ) -> None:
     seen: list[tuple[str, bool]] = []
 
-    def record(path: Path, _maximum: int, *, allow_read_grants: bool = False) -> object:
+    def record(path: Path, _maximum: int, *, allow_read_grants: bool = False,
+               readers: list[bool] | None = None) -> object:
         seen.append((path.name, allow_read_grants))
-        raise ZCodeRelayError("relay_pair_store_invalid")
+        return {}
 
     monkeypatch.setattr(relay, "_stable_json_file", record)
     with pytest.raises(ZCodeRelayError):
         relay.load_relay_v2_login(tmp_path)
+    v2 = list(seen)
+    seen.clear()
     with pytest.raises(ZCodeRelayError):
         relay.load_persisted_relay_identity(tmp_path)
-    assert seen == [("setting.json", True), ("setting.json", False)]
+    assert v2 == [
+        ("setting.json", True), ("credentials.json", True), ("telemetry-state.json", True)
+    ]
+    assert seen == [
+        ("setting.json", False), ("credentials.json", False), ("telemetry-state.json", False)
+    ]
+
+
+@posix_store
+@pytest.mark.parametrize(
+    "seal, expected",
+    [
+        (_v2os, None),
+        (lambda plain: plain, "credential_store_exposed"),
+        (None, "credential_store_exposed"),  # legacy enc:v1
+    ],
+)
+def test_a_store_with_readers_must_hold_only_os_sealed_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seal: object, expected: str | None
+) -> None:
+    sealer = seal if seal is not None else (lambda plain: _v1(plain, tmp_path))
+    _write_store(tmp_path, seal=sealer)  # type: ignore[arg-type]
+    # Another SID holds a read grant on credentials.json (only).
+    monkeypatch.setattr(
+        relay, "_verify_pairing_permissions",
+        lambda path, _metadata, **_kwargs: path.name == "credentials.json",
+    )
+    if expected is None:
+        login = relay.load_relay_v2_login(tmp_path, load_key=lambda _path: OS_KEY)
+        assert login.jwt == "header.payload.signature"
+    else:
+        with pytest.raises(ZCodeRelayError, match=expected):
+            relay.load_relay_v2_login(tmp_path, load_key=lambda _path: OS_KEY)
+
+
+@posix_store
+def test_a_mixed_store_with_readers_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_store(tmp_path, seal=_v2os)
+    root = tmp_path / ".zcode" / "v2"
+    credentials = json.loads((root / "credentials.json").read_text())
+    credentials["zcodejwttoken"] = _v1("header.payload.signature", tmp_path)
+    (root / "credentials.json").write_text(json.dumps(credentials))
+    monkeypatch.setattr(
+        relay, "_verify_pairing_permissions",
+        lambda path, _metadata, **_kwargs: path.name == "credentials.json",
+    )
+    with pytest.raises(ZCodeRelayError, match="credential_store_exposed"):
+        relay.load_relay_v2_login(tmp_path, load_key=lambda _path: OS_KEY)
+
+
+def test_read_grant_detection_is_reported() -> None:
+    assert relay._check_pairing_grants(
+        [(0, FULL, OWNER), (0, 0x001200A9, SANDBOX)], ALLOWED, allow_read_grants=True
+    )
+    assert not relay._check_pairing_grants([(0, FULL, OWNER)], ALLOWED, allow_read_grants=True)

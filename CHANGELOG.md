@@ -1,3 +1,9 @@
+## [0.9.1](https://github.com/ai-nd-co/agent-tools/compare/py-v0.9.0...py-v0.9.1) (2026-12-17)
+
+### Bug Fixes
+
+* **zcode:** accept read-only grants on the Desktop 4.x store ([#29](https://github.com/ai-nd-co/agent-tools/issues/29)) ([435d14e](https://github.com/ai-nd-co/agent-tools/commit/435d14e9dfbc64e6bbce8955e336fd1898b76253))
+
 ## [0.9.0](https://github.com/ai-nd-co/agent-tools/compare/py-v0.8.1...py-v0.9.0) (2026-12-17)
 
 ### Features

@@ -225,29 +225,32 @@ def test_startup_helpers_reset_module_path_before_any_command(helper):
     assert body[1] == _MODULE_PATH_RESET
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="real PowerShell helper/token fixture")
+@pytest.mark.skipif(sys.platform != "win32", reason="real Windows PowerShell fixture")
 def test_producer_fixture_survives_a_powershell_7_module_path(tmp_path):
     import shutil
 
     from agent_tools.tts_startup import _windows_system_directory
 
     pwsh = shutil.which("pwsh")
-    if pwsh is None:
-        pytest.skip("PowerShell 7 is not installed")
+    modules = Path(pwsh).resolve().parent / "Modules" if pwsh else None
+    if modules is None or not (modules / "Microsoft.PowerShell.Utility").is_dir():
+        pytest.skip("PowerShell 7 and its Utility module are not installed")
     root = Path(__file__).resolve().parents[1]
-    environment = dict(os.environ)
+    # Windows environment names are case-insensitive: drop every spelling before prepending.
+    inherited = os.environ.get("PSModulePath", "")
+    environment = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
     environment["PSModulePath"] = os.pathsep.join(
-        [str(Path(pwsh).resolve().parent / "Modules"), environment.get("PSModulePath", "")]
+        part for part in (str(modules), inherited) if part
     )
+    # The Hash scenario stops after Get-FileHash and ConvertTo-Json, before any token check.
     result = subprocess.run([
         str(_windows_system_directory() / "WindowsPowerShell/v1.0/powershell.exe"),
         "-NoProfile", "-File", str(root / "tests/fixtures/zcode_producer_startup.ps1"),
         "-Helper", str(root / "src/agent_tools/zcode_producer_startup.ps1"),
-        "-Scenario", "Absent", "-FixtureRoot", str(tmp_path),
+        "-Scenario", "Hash", "-FixtureRoot", str(tmp_path),
     ], capture_output=True, text=True, timeout=30, env=environment)
     assert result.returncode == 0, result.stderr
-    lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-    assert lines[0]["code"] == "producer_absent"
+    assert len(json.loads(result.stdout)["hashed"]) == 64
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="real Windows process tokens")

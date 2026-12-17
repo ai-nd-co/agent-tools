@@ -157,7 +157,15 @@ def _open_sealed(iv: bytes, tag: bytes, ciphertext: bytes, key: bytes) -> str:
         raise ZCodeRelayError("credential_decrypt_failed") from None
 
 
-def _stable_json_file(path: Path, maximum_bytes: int) -> object:
+def _stable_json_file(
+    path: Path,
+    maximum_bytes: int,
+    *,
+    allow_read_grants: bool = False,
+    readers: list[bool] | None = None,
+) -> object:
+    """Read a private JSON file. With allow_read_grants, `readers` (when given) records whether
+    another SID holds a read grant on it, so the caller can demand OS-sealed values."""
     try:
         before = path.lstat()
         if (
@@ -170,7 +178,7 @@ def _stable_json_file(path: Path, maximum_bytes: int) -> object:
             or not 0 < before.st_size <= maximum_bytes
         ):
             raise OSError("unsafe file")
-        _verify_pairing_permissions(path, before)
+        exposed = _verify_pairing_permissions(path, before, allow_read_grants=allow_read_grants)
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         try:
             opened = os.fstat(descriptor)
@@ -198,17 +206,50 @@ def _stable_json_file(path: Path, maximum_bytes: int) -> object:
             )
         ):
             raise OSError("file changed")
-        _verify_pairing_permissions(path, after)
+        exposed = (
+            _verify_pairing_permissions(path, after, allow_read_grants=allow_read_grants)
+            or exposed
+        )
+        if readers is not None:
+            readers.append(exposed)
         return json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ZCodeRelayError("relay_pair_store_invalid") from exc
 
 
-def _verify_pairing_permissions(path: Path, metadata: os.stat_result) -> None:
+# Read and execute rights only: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ |
+# GENERIC_EXECUTE. Any write, append, delete, WRITE_DAC, WRITE_OWNER or GENERIC_WRITE/ALL bit
+# falls outside this mask.
+_READ_ONLY_ACCESS_MASK = 0x001200A9 | 0x80000000 | 0x20000000
+_ACCESS_ALLOWED_ACE_TYPE = 0
+
+
+def _check_pairing_grants(
+    aces: Sequence[tuple[int, int, str]], allowed: set[str], *, allow_read_grants: bool
+) -> bool:
+    """Each ACE is (type, access mask, SID). The current user, SYSTEM and Administrators are
+    trusted. With allow_read_grants any other SID may hold read/execute rights only; otherwise no
+    other SID may hold any grant. Returns whether such a read grant is present."""
+    readers = False
+    for ace_type, mask, sid in aces:
+        if ace_type != _ACCESS_ALLOWED_ACE_TYPE:
+            raise OSError("unsupported grant")
+        if sid in allowed:
+            continue
+        if not allow_read_grants or mask & ~_READ_ONLY_ACCESS_MASK:
+            raise OSError("broad grant")
+        readers = True
+    return readers
+
+
+def _verify_pairing_permissions(
+    path: Path, metadata: os.stat_result, *, allow_read_grants: bool = False
+) -> bool:
+    """Returns whether another SID holds an (allowed) read grant."""
     if sys.platform != "win32":
         if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
             raise OSError("unsafe permissions")
-        return
+        return False
     try:
         win32api = importlib.import_module("win32api")
         win32con = importlib.import_module("win32con")
@@ -240,14 +281,21 @@ def _verify_pairing_permissions(path: Path, metadata: os.stat_result) -> None:
             getattr(win32security, "ACCESS_ALLOWED_CALLBACK_ACE_TYPE", 9),
             getattr(win32security, "ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE", 11),
         }
+        aces = []
         for index in range(acl.GetAceCount()):
             ace = acl.GetAce(index)
             if ace[0][0] not in granting:
                 continue
             if ace[0][0] != win32security.ACCESS_ALLOWED_ACE_TYPE:
                 raise OSError("unsupported grant")
-            if win32security.ConvertSidToStringSid(ace[2]) not in allowed:
-                raise OSError("broad grant")
+            aces.append(
+                (
+                    _ACCESS_ALLOWED_ACE_TYPE,
+                    int(ace[1]) & 0xFFFFFFFF,
+                    win32security.ConvertSidToStringSid(ace[2]),
+                )
+            )
+        return _check_pairing_grants(aces, allowed, allow_read_grants=allow_read_grants)
     except Exception as exc:
         raise OSError("pairing ACL could not be verified") from exc
 
@@ -1718,9 +1766,19 @@ def load_relay_v2_login(
     resolved_home = (home or Path.home()).resolve()
     root = resolved_home / ".zcode" / "v2"
     credentials_path = root / "credentials.json"
-    settings = _stable_json_file(root / "setting.json", 2 * 1024 * 1024)
-    credentials = _stable_json_file(credentials_path, 2 * 1024 * 1024)
-    telemetry = _stable_json_file(root / "telemetry-state.json", 512 * 1024)
+    # Desktop 4.x stores may carry read-only grants for other local groups (for example the Codex
+    # Windows sandbox's CodexSandboxUsers on ~/.zcode). Such a reader gains nothing usable only
+    # because the values are sealed with the owner's Credential Manager key, so when one is
+    # present every credential the bridge reads must be `enc:v2:os:`. Anything that could rewrite
+    # or take over these files is still refused. Containing directories are not checked here.
+    readers: list[bool] = []
+    settings = _stable_json_file(root / "setting.json", 2 * 1024 * 1024, allow_read_grants=True)
+    credentials = _stable_json_file(
+        credentials_path, 2 * 1024 * 1024, allow_read_grants=True, readers=readers
+    )
+    telemetry = _stable_json_file(
+        root / "telemetry-state.json", 512 * 1024, allow_read_grants=True
+    )
     if not all(isinstance(item, dict) for item in (settings, credentials, telemetry)):
         raise ZCodeRelayError("relay_pair_store_invalid")
     assert isinstance(settings, dict) and isinstance(credentials, dict)
@@ -1746,6 +1804,8 @@ def load_relay_v2_login(
         value = credentials.get(key)
         if not isinstance(value, str) or not value:
             raise ZCodeRelayError("relay_login_missing")
+        if any(readers) and not value.startswith("enc:v2:os:"):
+            raise ZCodeRelayError("credential_store_exposed")
         return decrypt_desktop_credential(
             value, credentials_path, home=resolved_home, load_key=load_key
         ).strip()

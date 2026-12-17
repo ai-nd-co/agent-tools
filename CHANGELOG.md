@@ -1,3 +1,9 @@
+## [0.9.0](https://github.com/ai-nd-co/agent-tools/compare/py-v0.8.1...py-v0.9.0) (2026-12-17)
+
+### Features
+
+* **zcode:** relay V2 terminal for ZCode Desktop 4.x (CLI 0.18.0) ([#28](https://github.com/ai-nd-co/agent-tools/issues/28)) ([700e8e9](https://github.com/ai-nd-co/agent-tools/commit/700e8e9eecd36173627dc9f89e07f784ccf37b1e))
+
 ## [0.8.1](https://github.com/ai-nd-co/agent-tools/compare/py-v0.8.0...py-v0.8.1) (2026-12-17)
 
 ### Bug Fixes

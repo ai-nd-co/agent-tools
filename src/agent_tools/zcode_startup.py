@@ -221,7 +221,7 @@ class WindowsBridgeHost:
             [str(_windows_system_directory() / "WindowsPowerShell/v1.0/powershell.exe"),
              "-NoProfile", "-NonInteractive", "-File", str(helper),
              "-Operation", "Start" if start else "Probe", "-Executable", str(self.executable),
-             "-Sha256", self.sha256, "-OwnerSid", self.owner_sid],
+             "-Sha256", self.sha256, "-OwnerSid", self.owner_sid, *self._topology()],
             capture_output=True, timeout=75, creationflags=subprocess.CREATE_NO_WINDOW,  # type: ignore[attr-defined,unused-ignore]
         )
         try:
@@ -233,6 +233,13 @@ class WindowsBridgeHost:
             if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,80}", code):
                 safe = code
             raise StartupError(safe)
+
+    def _topology(self) -> list[str]:
+        # The enrolled ZCode version decides which Desktop process chain proves the producer.
+        config = self.bridge.load_bridge_config(self.root)
+        if config.zcode_version in self.bridge.RELAY_V2_ZCODE_VERSIONS:
+            return ["-Topology", "V2", "-ZCodeCli", str(config.zcode_cli)]
+        return ["-Topology", "V1"]
 
     def observe(self) -> Observation:
         config = self.bridge.load_bridge_config(self.root)

@@ -33,6 +33,7 @@ MAX_PHYSICAL_FRAME_BYTES = 1024 * 1024
 # After authentication a quiet relay socket may idle this long between frames; the relay pings
 # and the bridge heartbeat runs every 10 s, so only a dead connection reaches it.
 ESTABLISHED_RECEIVE_TIMEOUT_SECONDS = 90.0
+ESTABLISHED_IO_TIMEOUT_SECONDS = 10.0
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_FRAGMENTS = 64
 MAX_WEBSOCKET_FRAGMENTS = 1024
@@ -890,14 +891,14 @@ class ChannelRpcClient:
             self._next_id += 1
             pending = _PendingCall(threading.Event())
             self._pending[request_id] = pending
-            try:
-                self._protocol.send(
-                    encode_message([100, request_id, channel, command], [argument])
-                )
-            except RelayClosedError:
-                # Delivery is ambiguous. The generation-preserving replay owns the
-                # eventual authoritative response for this still-pending request.
-                pass
+        # Send outside this client's lock: the protocol calls back into it (messages and
+        # degradation) while holding its own lock, so the order is always protocol -> client.
+        try:
+            self._protocol.send(encode_message([100, request_id, channel, command], [argument]))
+        except RelayClosedError:
+            # Delivery is ambiguous. A retired generation answers it with an unknown outcome;
+            # the library's generation-preserving replay (unused by the bridge) would own it.
+            pass
         if not pending.event.wait(timeout_seconds):
             with self._lock:
                 still_pending = self._pending.pop(request_id, None) is not None
@@ -933,13 +934,11 @@ class ChannelRpcClient:
             listener_id = self._next_id
             self._next_id += 1
             self._listeners[listener_id] = listener
-            try:
-                self._protocol.send(
-                    encode_message([102, listener_id, channel, event], argument)
-                )
-            except RelayClosedError:
-                pass
-            return ChannelSubscription(self, listener_id)
+        try:
+            self._protocol.send(encode_message([102, listener_id, channel, event], argument))
+        except RelayClosedError:
+            pass
+        return ChannelSubscription(self, listener_id)
 
     def abort(self, error: ZCodeRelayError | None = None) -> None:
         resolved = error or ZCodeRelayError("channel_aborted")
@@ -962,10 +961,10 @@ class ChannelRpcClient:
         with self._lock:
             if self._listeners.pop(listener_id, None) is None or self._abort_error:
                 return
-            try:
-                self._protocol.send(encode_message([103, listener_id], None))
-            except RelayClosedError:
-                pass
+        try:
+            self._protocol.send(encode_message([103, listener_id], None))
+        except RelayClosedError:
+            pass
 
     def _accept(self, data: bytes) -> None:
         try:
@@ -1218,6 +1217,8 @@ class WebSocketConnection:
         self._buffered_events: queue.SimpleQueue[tuple[int, bytes]] = queue.SimpleQueue()
         self._send_lock = threading.Lock()
         self._closed = False
+        self._idle_limit: float | None = None
+        self._last_data = time.monotonic()
         if buffered:
             for event in self._codec.feed(buffered):
                 self._buffered_events.put(event)
@@ -1345,9 +1346,11 @@ class WebSocketConnection:
         )
 
     def set_receive_timeout(self, seconds: float) -> None:
-        """Replace the establishment timeout once the connection is authenticated."""
+        """Once authenticated: a socket operation may block ESTABLISHED_IO_TIMEOUT_SECONDS (this
+        bounds writes and cleanup), while receive tolerates up to `seconds` without any frame."""
+        self._idle_limit = seconds
         try:
-            self._transport.settimeout(seconds)
+            self._transport.settimeout(ESTABLISHED_IO_TIMEOUT_SECONDS)
         except OSError:
             pass
 
@@ -1364,9 +1367,18 @@ class WebSocketConnection:
             except queue.Empty:
                 try:
                     data = self._transport.recv(65536)
+                except TimeoutError as exc:
+                    if (
+                        self._idle_limit is not None
+                        and time.monotonic() - self._last_data < self._idle_limit
+                    ):
+                        continue
+                    self._closed = True
+                    raise RelayClosedError("websocket_io_error") from exc
                 except OSError as exc:
                     self._closed = True
                     raise RelayClosedError("websocket_io_error") from exc
+                self._last_data = time.monotonic()
                 if not data:
                     self._closed = True
                     raise RelayClosedError("websocket_closed") from None
@@ -1584,7 +1596,8 @@ class RelayTerminal:
             self._connection.send_json(value)
         except (OSError, RelayClosedError):
             self._record_failure(RelayClosedError("relay_io_error"))
-            raise RelayClosedError("relay_io_error") from None
+            # Raise whatever failed first: a session conflict outranks the write error it caused.
+            raise self._failure or RelayClosedError("relay_io_error") from None
 
     def _receive_loop(self) -> None:
         try:
@@ -1832,12 +1845,20 @@ class RelayTerminalV2(RelayTerminal):
         if expected_identity is not None and self.login_identity != expected_identity:
             # Checked before any token is requested, so another account is never contacted.
             raise ZCodeRelayError("relay_identity_changed")
-        token = self._request_token(login.endpoint_origin, login.jwt, min(15.0, timeout_seconds))
+        deadline = time.monotonic() + timeout_seconds
+
+        def left() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ZCodeRelayError("relay_auth_timeout")
+            return remaining
+
+        token = self._request_token(login.endpoint_origin, login.jwt, min(15.0, left()))
         url = self._ws_url(login.endpoint_origin) + "?" + urllib.parse.urlencode(
             {"token": token, "mid": login.device_mid}
         )
         self.identity = RelayIdentity(login.device_sid, login.device_mid, "")
-        connection = WebSocketConnection.connect(url, timeout_seconds=timeout_seconds)
+        connection = WebSocketConnection.connect(url, timeout_seconds=left())
         self._connection = connection
         # The relay pings; WebSocketConnection.receive answers them without returning, so a
         # socket timeout alone cannot bound the handshake. The timer closes the socket instead.
@@ -1861,7 +1882,12 @@ class RelayTerminalV2(RelayTerminal):
                 except (OSError, ZCodeRelayError):
                     return
 
-        timer = threading.Timer(timeout_seconds, expire)
+        try:
+            remaining = left()
+        except ZCodeRelayError:
+            connection.close()
+            raise
+        timer = threading.Timer(remaining, expire)
         timer.daemon = True
         timer.start()
         poller: threading.Thread | None = None

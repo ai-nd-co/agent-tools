@@ -916,9 +916,16 @@ def test_frames_of_a_previous_bridge_are_dropped_not_fatal(
 
         def flushing() -> FakeDesktopTerminal:
             terminal = real()
-            # Desktop flushes 20 retained frames of the previous bridge at the new terminal.
-            for sequence in range(1, 21):
-                terminal._push({"zcode_type": "rpc-frame", **old.to_wire(), "seq": sequence})
+            # Desktop flushes 20 retained frames of the previous bridge at the new terminal, as
+            # soon as it pairs (the handler is installed by then).
+            connect = terminal.connect
+
+            def connect_and_flush(timeout_seconds: float = 30.0, **kwargs: object) -> None:
+                connect(timeout_seconds, **kwargs)  # type: ignore[arg-type]
+                for sequence in range(1, 21):
+                    terminal._push({"zcode_type": "rpc-frame", **old.to_wire(), "seq": sequence})
+
+            terminal.connect = connect_and_flush  # type: ignore[method-assign]
             return terminal
 
         monkeypatch.setattr(bridge, "RelayTerminalV2", flushing)
@@ -939,6 +946,19 @@ def test_a_pending_call_expiring_during_reconnect_does_not_kill_recovery(
         rpc = controller.rpc
         assert rpc is not None
         terminal = desktop.terminals[-1]
+        # A call in flight when the relay drops: Desktop never answers it.
+        terminal._answer = lambda _protocol, _data: None  # type: ignore[method-assign]
+        outcome: list[BaseException] = []
+
+        def pending_call() -> None:
+            try:
+                rpc.call("zcode-task", "createTask", {}, 30.0)
+            except BaseException as exc:
+                outcome.append(exc)
+
+        caller = threading.Thread(target=pending_call)
+        caller.start()
+        time.sleep(0.2)
         terminal.fail(RelayClosedError("relay_io_error"))
         offline: list[int] = []
 
@@ -953,11 +973,12 @@ def test_a_pending_call_expiring_during_reconnect_does_not_kill_recovery(
 
         monkeypatch.setattr(bridge, "RelayTerminalV2", down)
         controller.monitor(1.0)
+        caller.join(5.0)
         assert offline and controller.fatal is None and controller.rpc is None
-        # The failed generation's calls were retired with an unknown outcome; a late timeout of
-        # its carrier no longer reaches the controller.
-        with pytest.raises(ZCodeRelayError):
-            rpc.call("zcode-task", "createTask", {}, 0.05)
+        # The in-flight call ended with an unknown outcome at once, and the retired carrier
+        # cannot fail the controller.
+        codes = [getattr(exc, "code", None) for exc in outcome]
+        assert codes == ["channel_request_outcome_unknown"]
         assert controller.fatal is None
         monkeypatch.setattr(bridge, "RelayTerminalV2", desktop.terminal)
         controller._next_reconnect_at = 0.0
@@ -992,7 +1013,7 @@ def test_kicked_during_rpc_setup_is_a_session_conflict(
     started = time.monotonic()
     with pytest.raises(RelayConflictError):
         controller.start()
-    assert time.monotonic() - started < 40.0
+    assert time.monotonic() - started < 5.0
     controller.close()
 
 
@@ -1009,9 +1030,9 @@ def test_an_authenticated_socket_gets_the_idle_timeout_not_the_handshake_one() -
     try:
         terminal.connect(timeout_seconds=2.0)
         assert terminal._connection is not None
-        assert terminal._connection._transport.gettimeout() == (
-            relay.ESTABLISHED_RECEIVE_TIMEOUT_SECONDS
-        )
+        connection = terminal._connection
+        assert connection._transport.gettimeout() == relay.ESTABLISHED_IO_TIMEOUT_SECONDS
+        assert connection._idle_limit == relay.ESTABLISHED_RECEIVE_TIMEOUT_SECONDS
     finally:
         released.set()
         terminal.close()

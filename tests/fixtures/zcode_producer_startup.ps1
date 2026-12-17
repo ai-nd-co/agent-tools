@@ -44,6 +44,7 @@ function Get-CimInstance { param($ClassName,$Filter)
     return @($desktop,$hostProcess,$backend)
 }
 $operation=if($Scenario -in @('Launch','Medium','Foreign','Multiple')) {'Start'}else{'Probe'}
-& $Helper -Operation $operation -Executable $global:Task354FixtureExe -Sha256 $hash -OwnerSid $owner -TimeoutSeconds 1
+$topology=if($Scenario -like 'Desktop4*') {@{Topology='V2';ZCodeCli=(Join-Path $FixtureRoot 'resources\glm\zcode.cjs')}} else {@{}}
+& $Helper -Operation $operation -Executable $global:Task354FixtureExe -Sha256 $hash -OwnerSid $owner -TimeoutSeconds 1 @topology
 @{launches=$global:Task354Launches}|ConvertTo-Json -Compress
 exit 0

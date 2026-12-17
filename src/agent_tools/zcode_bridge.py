@@ -2400,6 +2400,17 @@ class _BridgeRelayController:
         if self._fatal:
             terminal.close()
             raise self._fatal
+        setup_done = threading.Event()
+
+        def abort_setup_on_terminal_failure() -> None:
+            # Until commit, a failed candidate terminal (KICKED, lost socket) ends the setup calls
+            # at once instead of leaving them to their timeouts.
+            while not setup_done.is_set():
+                if terminal.wait_failed(0.25) and not setup_done.is_set():
+                    rpc.abort(terminal.failure or RelayClosedError("relay_closed"))
+                    return
+
+        threading.Thread(target=abort_setup_on_terminal_failure, daemon=True).start()
         try:
             rpc.wait_initialized(left(30.0))
             hello = rpc.call("zcode-agent", "helloConversationV4", None, left(30.0))
@@ -2423,12 +2434,25 @@ class _BridgeRelayController:
                 },
                 left(30.0),
             )
-        except ZCodeRelayError:
+        except ZCodeRelayError as error:
             # The channel client does not watch the terminal: report a KICKED or a lost socket
-            # as itself, not as the RPC timeout it caused.
-            if terminal.failure is not None:
-                raise terminal.failure from None
+            # as itself, not as the RPC timeout it caused. A setup call that timed out on a
+            # healthy candidate ran out of this attempt's budget; nothing the owner asked for
+            # was sent yet, so that is a connect timeout to retry, not a carrier failure.
+            failure = terminal.failure
+            if isinstance(failure, RelayConflictError):
+                raise failure from None
+            setup_codes = {
+                "channel_initialize_timeout", "channel_request_outcome_unknown",
+                "channel_read_timeout",
+            }
+            if error.code in setup_codes and (failure is None or failure.code in setup_codes):
+                raise ZCodeRelayError("relay_connect_timeout") from None
+            if failure is not None:
+                raise failure from None
             raise
+        finally:
+            setup_done.set()
         if terminal.failure is not None:
             raise terminal.failure
         with self._lock:
@@ -2548,6 +2572,10 @@ class _BridgeHandler(socketserver.BaseRequestHandler):
             head, buffered = _read_upgrade(request)
             headers = _validate_upgrade(head, self.server.service, request)
             if headers is None:
+                return
+            if self.server.service.controller.last_code == "reconnecting":
+                # Admit a new client only with a live relay generation; it retries the upgrade.
+                _http_error(request, 503, "relay_reconnecting")
                 return
             if not self.server.service.claim_client():
                 _http_error(request, 409, "bridge_busy")
@@ -2673,7 +2701,9 @@ def _http_error(transport: socket.socket | None, status: int, code: str) -> None
     if transport is None:
         return
     body = json.dumps({"error": {"code": code}}, separators=(",", ":")).encode("ascii")
-    reason = {400: "Bad Request", 401: "Unauthorized", 409: "Conflict"}.get(status, "Error")
+    reason = {
+        400: "Bad Request", 401: "Unauthorized", 409: "Conflict", 503: "Service Unavailable"
+    }.get(status, "Error")
     try:
         transport.sendall(
             (

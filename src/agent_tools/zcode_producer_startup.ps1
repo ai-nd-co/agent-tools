@@ -3,7 +3,11 @@ param(
     [Parameter(Mandatory=$true)][string]$Executable,
     [Parameter(Mandatory=$true)][ValidatePattern('^[a-f0-9]{64}$')][string]$Sha256,
     [Parameter(Mandatory=$true)][string]$OwnerSid,
-    [ValidateRange(1,60)][int]$TimeoutSeconds = 60
+    [ValidateRange(1,60)][int]$TimeoutSeconds = 60,
+    # V1: Desktop 3.x (app-server directly under a NodeService host). V2: Desktop 4.x (app-server
+    # of the enrolled CLI under the runtime host). Chosen from the enrolled ZCode version.
+    [ValidateSet('V1','V2')][string]$Topology = 'V1',
+    [string]$ZCodeCli = ''
 )
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath=Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\WindowsPowerShell\v1.0\Modules'
@@ -64,7 +68,7 @@ function Get-Proof {
     # <install>\resources\tools\runtime-host\zcode-runtime-host.exe, itself a child of a
     # NodeService host. Their parent is not ZCode.exe, so they are excluded from the Desktop root.
     $install=Split-Path -Parent $Executable
-    $cli=[regex]::Escape((Join-Path $install 'resources\glm\zcode.cjs'))
+    $cli=[regex]::Escape($ZCodeCli)
     $runtimeHost=Join-Path $install 'resources\tools\runtime-host\zcode-runtime-host.exe'
     $backendPattern='^"?[^"]*ZCode\.exe"?\s+"?'+$cli+'"?\s+"?app-server"?(?:\s|$)'
     $legacyBackendPattern='zcode\.cjs["\s]+app-server(?:\s|$)'
@@ -79,16 +83,20 @@ function Get-Proof {
     if(@($hosts|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
     # 3.x: app-server directly under a NodeService host. 4.x: the pinned ZCode.exe running the
     # pinned CLI's app-server under this Desktop's runtime host, which must be High as well.
-    $runtimeHosts=@($all|Where-Object {$_.ParentProcessId -in @($hosts.ProcessId) -and $_.ExecutablePath -eq $runtimeHost})
-    if(@($runtimeHosts|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
-    $children=@($all|Where-Object {$_.ParentProcessId -in @($hosts.ProcessId) -and $_.ExecutablePath -ne $runtimeHost -and $_.CommandLine -match $legacyBackendPattern})
-    $children+=@($all|Where-Object {$_.ParentProcessId -in @($runtimeHosts.ProcessId) -and
-        $_.ExecutablePath -eq $Executable -and $_.CommandLine -match $backendPattern})
+    if($Topology -eq 'V1') {
+        $children=@($all|Where-Object {$_.ParentProcessId -in @($hosts.ProcessId) -and $_.CommandLine -match $legacyBackendPattern})
+    } else {
+        $runtimeHosts=@($all|Where-Object {$_.ParentProcessId -in @($hosts.ProcessId) -and $_.ExecutablePath -eq $runtimeHost})
+        if(@($runtimeHosts|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
+        $children=@($all|Where-Object {$_.ParentProcessId -in @($runtimeHosts.ProcessId) -and
+            $_.ExecutablePath -eq $Executable -and $_.CommandLine -match $backendPattern})
+    }
     if($children.Count -eq 0) {return @{code='producer_waiting_backend';desktopPid=[int]$desktop.ProcessId}}
     if(@($children|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
     return @{code='producer_ready';desktopPid=[int]$desktop.ProcessId;backendCount=$children.Count;sessionId=$script:sessionId;high=$true}
 }
 try {
+    if($Topology -eq 'V2' -and (-not [IO.Path]::IsPathRooted($ZCodeCli) -or $ZCodeCli -notmatch '\\zcode\.cjs$')) {throw 'producer_identity_drift'}
     $script:sessionId=[Diagnostics.Process]::GetCurrentProcess().SessionId
     $caller=[ZCodeStartupToken]::Read([uint32]$PID)
     if($script:sessionId -eq 0 -or $null -eq $caller -or $caller[0] -ne $OwnerSid -or $caller[1] -ne '1' -or $caller[2] -ne '12288') {throw 'startup_not_high_owner_interactive'}

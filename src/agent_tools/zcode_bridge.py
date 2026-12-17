@@ -1959,11 +1959,18 @@ class _BridgeRelayController:
         # discover a task in a permitted ALTERNATE local workspace; the empty catalog lists and
         # records every local workspace. The caller's own request is still workspace-scoped by
         # the unchanged scope check afterwards, and foreign results remain unauthorized.
-        # Discovery is a catalog read: its timeout must not retire the relay generation.
+        # Discovery is a catalog read: its timeout must not retire the relay generation. But a
+        # timed-out or partial refresh may already have updated Desktop's own task routing
+        # (listTasks remembers each task's workspace) without updating ours, so forget every
+        # discovered target: nothing is used again until a complete catalog re-establishes it.
         try:
             self.call(generation, "zcode-task", "listTasks", {}, timeout, discovery=True)
-        except BridgeError:
-            pass
+        except BridgeError as exc:
+            if exc.code == "channel_read_timeout":
+                with self._lock:
+                    self._known_task_ids.clear()
+                    self._known_session_ids.clear()
+                    self._task_workspaces.clear()
 
     def _targets_undiscovered_id(self, channel: str, operation: str, argument: object) -> bool:
         # Only a string id is a discovery candidate. A malformed (non-string, e.g. list/object)

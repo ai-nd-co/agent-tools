@@ -65,6 +65,12 @@ def test_private_config_write_preserves_owner_access_to_runtime_children(tmp_pat
     nested.mkdir()
     child = nested / "runtime.bin"
     child.write_bytes(b"preserve runtime access")
+    # An elevated token (the hosted Windows runner) gives new files the Administrators group as
+    # owner; make the fixture child owned by the token user, keeping its inherited DACL, and
+    # prove the precondition so a failure below can only come from the write under test.
+    win32security.SetNamedSecurityInfo(str(child), win32security.SE_FILE_OBJECT,
+        win32security.OWNER_SECURITY_INFORMATION, owner, None, None, None)
+    voice._verify_owner_only(child)
     try:
         voice._write_private_bytes(root / "config.json", b"{}", replace=False)
         assert child.read_bytes() == b"preserve runtime access"

@@ -1,3 +1,18 @@
+## [0.8.1](https://github.com/ai-nd-co/agent-tools/compare/py-v0.8.0...py-v0.8.1) (2026-12-17)
+
+### Bug Fixes
+
+* **zcode:** admit only verified ZCode versions and name the relay V2 migration ([7d41707](https://github.com/ai-nd-co/agent-tools/commit/7d417071ff10574bf5df8fed896dd10862b2468d))
+* **zcode:** forget discovered targets after an incomplete catalog refresh ([042ed73](https://github.com/ai-nd-co/agent-tools/commit/042ed7386f2582e11258263b70445965730a4e66))
+* **zcode:** forget discovered targets on any failed catalog refresh ([9e19adf](https://github.com/ai-nd-co/agent-tools/commit/9e19adf74da312bcb1db66ab1cdfc14f06c8d44d))
+* **zcode:** harden catalog rediscovery per codex audit ([2433bed](https://github.com/ai-nd-co/agent-tools/commit/2433bed9efac72e28743062e088b31ec50fa3dc4))
+* **zcode:** keep catalog discovery a nonfatal read that never moves a binding ([4adbb1d](https://github.com/ai-nd-co/agent-tools/commit/4adbb1d914e9ed8a102ba5f70a56593163404d16))
+* **zcode:** let discovery bindings follow the catalog like Desktop does ([f9f3d51](https://github.com/ai-nd-co/agent-tools/commit/f9f3d516a1f90422de5f4fb1e41cf21c09f14657))
+* **zcode:** rediscover a saved conversation before judging it out of scope ([0d8e120](https://github.com/ai-nd-co/agent-tools/commit/0d8e120d307a8244ae676d24bdad08463970db73))
+* **zcode:** rediscover a saved subscription too, not only calls ([14f04f1](https://github.com/ai-nd-co/agent-tools/commit/14f04f191a7489d8f868eb8ff0aa3033e6b53fe1))
+* **zcode:** reject a malformed V4 command type instead of crashing ([093796a](https://github.com/ai-nd-co/agent-tools/commit/093796a859e9ce4d8f0938a1ba4fc343f480bbda))
+* **zcode:** split an unclean version probe from a mismatch, tighten V2 detection ([d4a7c49](https://github.com/ai-nd-co/agent-tools/commit/d4a7c49acb0007baffa7d07634c816dff796774a))
+
 ## [0.8.0](https://github.com/ai-nd-co/agent-tools/compare/py-v0.7.6...py-v0.8.0) (2026-12-17)
 
 ### Features

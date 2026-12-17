@@ -234,19 +234,22 @@ def _fake_zcode_version(
 
 
 def test_supported_zcode_versions_are_explicit() -> None:
-    # 0.18.x (Desktop 4.x) uses the relay V2 this bridge cannot authenticate to; see the constant.
-    assert bridge.SUPPORTED_ZCODE_VERSIONS == frozenset({"0.16.5"})
+    # 0.16.5 is Desktop 3.x (relay V1); 0.18.x is Desktop 4.x (relay V2).
+    # 0.18.4 (Desktop 4.2.1) waits for its own live run.
+    assert bridge.SUPPORTED_ZCODE_VERSIONS == frozenset({"0.16.5", "0.18.0"})
+    assert bridge.RELAY_V2_ZCODE_VERSIONS == frozenset({"0.18.0"})
 
 
+@pytest.mark.parametrize("installed", ["0.16.5", "0.18.0"])
 def test_prepare_accepts_verified_zcode_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: str
 ) -> None:
-    zcode = _fake_zcode_version(tmp_path, monkeypatch, b"0.16.5\n")
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, installed.encode("ascii") + b"\n")
 
-    assert bridge._installed_zcode_version(zcode) == "0.16.5"
+    assert bridge._installed_zcode_version(zcode) == installed
 
 
-@pytest.mark.parametrize("installed", ["0.16.6", "0.16.9", "0.18.0", "0.18.4"])
+@pytest.mark.parametrize("installed", ["0.16.6", "0.16.9", "0.18.1", "0.18.4", "0.19.0"])
 def test_prepare_rejects_unverified_zcode_version_and_names_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: str
 ) -> None:
@@ -256,7 +259,7 @@ def test_prepare_rejects_unverified_zcode_version_and_names_it(
         bridge._installed_zcode_version(zcode)
     assert failure.value.code == "zcode_version_mismatch"
     assert f"ZCode CLI {installed} " in str(failure.value)
-    assert "verified: 0.16.5" in str(failure.value)
+    assert "verified: 0.16.5, 0.18.0" in str(failure.value)
 
 
 def test_prepare_does_not_echo_an_unrecognized_zcode_version(
@@ -296,7 +299,9 @@ def test_prepare_reports_an_unclean_version_probe_as_unavailable(
     assert failure.value.code == "zcode_version_unavailable"
 
 
-@pytest.mark.parametrize(("version", "admitted"), [("0.16.5", True), ("0.18.0", False)])
+@pytest.mark.parametrize(
+    ("version", "admitted"), [("0.16.5", True), ("0.18.0", True), ("0.18.1", False)]
+)
 def test_config_load_admits_only_verified_zcode_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, admitted: bool
 ) -> None:
@@ -1563,39 +1568,12 @@ def test_relay_controller_rejects_calls_while_reconnecting(tmp_path: Path) -> No
     assert failure.value.code == "relay_reconnecting"
 
 
-def test_relay_controller_fails_closed_after_rebind_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
-
-    class FailedTerminal:
-        failure = bridge.ZCodeRelayError("websocket_closed")
-
-        @staticmethod
-        def wait_failed(_timeout: float) -> bool:
-            return True
-
-    controller.terminal = FailedTerminal()  # type: ignore[assignment]
-    monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
-
-    def failed_connect(*, reconnect: bool) -> None:
-        assert reconnect
-        controller._rebind_committed = True
-        raise bridge.ZCodeRelayError("channel_initialize_timeout")
-
-    monkeypatch.setattr(controller, "_connect", failed_connect)
-
-    controller.monitor(0.01)
-
-    assert controller.fatal is not None
-    assert controller.fatal.code == "relay_reconnect_commit_failed"
-
-
 @pytest.mark.parametrize("failure_code", [
     "websocket_io_error", "websocket_upgrade_retryable_408",
     "websocket_upgrade_retryable_429", "websocket_upgrade_retryable_500",
     "websocket_upgrade_retryable_502", "websocket_upgrade_retryable_503",
-    "websocket_upgrade_retryable_504",
+    "websocket_upgrade_retryable_504", "relay_desktop_offline", "relay_token_retryable_503",
+    "relay_heartbeat_timeout", "websocket_peer_closed", "relay_connect_timeout",
 ])
 def test_relay_network_outage_keeps_server_recoverable_without_replaying_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_code: str
@@ -1612,31 +1590,69 @@ def test_relay_network_outage_keeps_server_recoverable_without_replaying_calls(
     controller.terminal = FailedTerminal()  # type: ignore[assignment]
     now = [0.0]
     attempts = []
-    monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
+    sleeps: list[float] = []
+    monkeypatch.setattr(bridge.time, "sleep", sleeps.append)
     monkeypatch.setattr(bridge.time, "monotonic", lambda: now[0])
 
-    def connect(*, reconnect: bool) -> None:
+    def connect(*, reconnect: bool, timeout_seconds: float) -> None:
         assert reconnect
-        attempts.append(1)
-        if len(attempts) <= bridge.MAX_RECONNECTS:
+        assert timeout_seconds == bridge.RECONNECT_TIMEOUT_SECONDS
+        attempts.append(now[0])
+        if len(attempts) <= 3:
             raise bridge.RelayClosedError(failure_code)
         controller.last_code = "ready"
 
     monkeypatch.setattr(controller, "_connect", connect)
+    # One attempt per monitor call, so a stop request is seen between attempts.
     controller.monitor(0)
+    assert attempts == [0.0]
     assert controller.fatal is None
     assert controller.last_code == "reconnecting"
     with pytest.raises(BridgeError) as error:
         controller.call(1, "zcode-task", "listTasks", {}, 1)
     assert error.value.code == "relay_reconnecting"
-    now[0] = 59
-    controller.monitor(0)
-    assert len(attempts) == bridge.MAX_RECONNECTS
-    now[0] = 61
-    controller.monitor(0)
-    assert len(attempts) == bridge.MAX_RECONNECTS + 1
+    # During the backoff monitor waits instead of spinning, and does not reconnect.
+    now[0] = 1.0
+    controller.monitor(0.25)
+    assert attempts == [0.0] and sleeps[-1] == 0.25
+    for moment in (2.0, 6.0, 14.0):
+        now[0] = moment
+        controller.monitor(0)
+    assert attempts == [0.0, 2.0, 6.0, 14.0]
     assert controller.fatal is None
     assert controller.last_code == "ready"
+    assert not controller._reconnecting
+    assert controller.reconnect_count == 0
+
+
+def test_relay_reconnect_backoff_is_capped_at_a_minute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
+
+    class FailedTerminal:
+        failure = bridge.ZCodeRelayError("websocket_closed")
+
+        @staticmethod
+        def wait_failed(_timeout: float) -> bool:
+            return True
+
+    controller.terminal = FailedTerminal()  # type: ignore[assignment]
+    now = [0.0]
+    monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: now[0])
+
+    def connect(*, reconnect: bool, timeout_seconds: float) -> None:
+        raise bridge.RelayClosedError("relay_desktop_offline")
+
+    monkeypatch.setattr(controller, "_connect", connect)
+    delays = []
+    for _ in range(8):
+        controller.monitor(0)
+        delays.append(controller._next_reconnect_at - now[0])
+        now[0] = controller._next_reconnect_at
+    assert delays == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
+    assert controller.fatal is None
 
 
 @pytest.mark.parametrize("failure_code", [
@@ -1658,7 +1674,7 @@ def test_relay_auth_failure_is_not_treated_as_a_network_outage(
 
     controller.terminal = FailedTerminal()  # type: ignore[assignment]
     monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
-    def connect(*, reconnect: bool) -> None:
+    def connect(*, reconnect: bool, timeout_seconds: float) -> None:
         raise bridge.ZCodeRelayError(failure_code)
     monkeypatch.setattr(controller, "_connect", connect)
     controller.monitor(0)

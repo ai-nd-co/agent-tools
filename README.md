@@ -289,8 +289,10 @@ acknowledgement or expiry.
 ### Disposable ZCode Desktop bridge
 
 The ZCode bridge controls the already-running, already-paired ZCode Desktop harness through its official
-Web Remote Control relay. It pins the installed ZCode CLI to `0.16.5`, loads the Desktop relay pair only in
-memory, and creates a separate protected bearer and stable AgentTools bridge identity.
+Web Remote Control relay. It pins the installed ZCode CLI to a verified version (`0.16.5` for Desktop 3.x,
+`0.18.0` for Desktop 4.x). It loads the Desktop relay pairing (3.x) or reuses Desktop's own Z.ai login for the
+token relay (4.x) only in memory, and creates a separate protected bearer and stable AgentTools bridge
+identity. See `docs/zcode-owner-login.md`.
 
 Prepare one exact Tailscale endpoint and existing workspace, then supervise the disposable process:
 

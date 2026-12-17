@@ -143,6 +143,15 @@ def test_reconnecting_uses_bridge_budget_and_bounded_readiness():
     assert ("retire",) not in host.calls
 
 
+def test_a_proved_generation_is_supervised_through_a_long_reconnect():
+    clock = Clock()
+    host = Host([Observation("ready", GENERATION, True)] +
+                [Observation("reconnecting", GENERATION, True)] * 2000)
+    assert run(host, lambda: clock.now >= 300, clock) == "stopped"
+    assert host.calls.count(("stop",)) == 1
+    assert ("retire",) not in host.calls
+
+
 def test_stop_uses_existing_bridge_contract_once():
     clock = Clock()
     host = Host([Observation("ready", GENERATION, True)])
@@ -187,6 +196,12 @@ def test_five_minutes_stable_resets_crash_budget():
     ("Multiple", "producer_ambiguous", 0),
     ("High", "producer_ready", 0),
     ("Launch", "producer_ready", 1),
+    ("Desktop4", "producer_ready", 0),
+    ("Desktop4Medium", "producer_child_token_unproved", 0),
+    ("Desktop4MediumRuntime", "producer_child_token_unproved", 0),
+    ("Desktop4Orphan", "producer_waiting_backend", 0),
+    ("Desktop4ForeignCli", "producer_waiting_backend", 0),
+    ("Desktop4RootArgument", "producer_ready", 0),
 ])
 def test_actual_producer_helper_with_disposable_process_observations(
     scenario, code, launches, tmp_path

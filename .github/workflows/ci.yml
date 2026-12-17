@@ -35,7 +35,7 @@ jobs:
       - name: Install Windows-only dependencies
         if: runner.os == 'Windows'
         run: >
-          python -m pip install "pywin32>=311"
+          python -m pip install "pywin32>=311" "tzdata>=2025.2"
           "winrt-Windows.Foundation>=3.2.1" "winrt-Windows.Foundation.Collections>=3.2.1"
           "winrt-Windows.Globalization>=3.2.1" "winrt-Windows.Graphics.Imaging>=3.2.1"
           "winrt-Windows.Media.Ocr>=3.2.1"

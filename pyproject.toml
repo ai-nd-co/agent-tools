@@ -29,6 +29,7 @@ dependencies = [
   "numpy>=1.26.0",
   "qrcode>=8.0",
   "pywin32>=311; sys_platform == 'win32'",
+  "tzdata>=2025.2; sys_platform == 'win32'",
 ]
 
 [project.urls]

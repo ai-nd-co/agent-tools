@@ -217,7 +217,7 @@ class WindowsBridgeHost:
              "-NoProfile", "-NonInteractive", "-File", str(helper),
              "-Operation", "Start" if start else "Probe", "-Executable", str(self.executable),
              "-Sha256", self.sha256, "-OwnerSid", self.owner_sid],
-            capture_output=True, timeout=75, creationflags=subprocess.CREATE_NO_WINDOW,
+            capture_output=True, timeout=75, creationflags=subprocess.CREATE_NO_WINDOW,  # type: ignore[attr-defined,unused-ignore]
         )
         try:
             code = json.loads(result.stdout).get("code")

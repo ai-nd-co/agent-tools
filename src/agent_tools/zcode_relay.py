@@ -30,6 +30,9 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAX_PHYSICAL_FRAME_BYTES = 1024 * 1024
+# After authentication a quiet relay socket may idle this long between frames; the relay pings
+# and the bridge heartbeat runs every 10 s, so only a dead connection reaches it.
+ESTABLISHED_RECEIVE_TIMEOUT_SECONDS = 90.0
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 MAX_FRAGMENTS = 64
 MAX_WEBSOCKET_FRAGMENTS = 1024
@@ -1341,6 +1344,13 @@ class WebSocketConnection:
             buffered=buffered,
         )
 
+    def set_receive_timeout(self, seconds: float) -> None:
+        """Replace the establishment timeout once the connection is authenticated."""
+        try:
+            self._transport.settimeout(seconds)
+        except OSError:
+            pass
+
     def send_text(self, value: str) -> None:
         self._send(1, value.encode("utf-8"))
 
@@ -1457,6 +1467,7 @@ class RelayTerminal:
         self._payload_handler: Callable[[object], None] | None = None
         self._failure: ZCodeRelayError | None = None
         self._failure_event = threading.Event()
+        self._failure_lock = threading.Lock()
         self._receiver: threading.Thread | None = None
         self._closed_intentionally = False
 
@@ -1517,6 +1528,7 @@ class RelayTerminal:
                     }
                 )
             elif kind == "auth_ack" and challenged:
+                connection.set_receive_timeout(ESTABLISHED_RECEIVE_TIMEOUT_SECONDS)
                 self._receiver = threading.Thread(target=self._receive_loop, daemon=True)
                 self._receiver.start()
                 return
@@ -1545,12 +1557,16 @@ class RelayTerminal:
         return self._failure_event.wait(timeout_seconds)
 
     def fail(self, error: ZCodeRelayError) -> None:
-        """Fail this connection from outside the receiver; the first failure wins."""
-        if not self._failure_event.is_set():
-            self._failure = error
-            self._failure_event.set()
+        """Fail this connection; the first failure wins, so a session conflict is kept."""
+        self._record_failure(error)
         if self._connection:
             self._connection.close()
+
+    def _record_failure(self, error: ZCodeRelayError) -> None:
+        with self._failure_lock:
+            if not self._failure_event.is_set():
+                self._failure = error
+                self._failure_event.set()
 
     def close(self) -> None:
         self._closed_intentionally = True
@@ -1567,9 +1583,8 @@ class RelayTerminal:
         try:
             self._connection.send_json(value)
         except (OSError, RelayClosedError):
-            self._failure = RelayClosedError("relay_io_error")
-            self._failure_event.set()
-            raise self._failure from None
+            self._record_failure(RelayClosedError("relay_io_error"))
+            raise RelayClosedError("relay_io_error") from None
 
     def _receive_loop(self) -> None:
         try:
@@ -1589,10 +1604,9 @@ class RelayTerminal:
                     raise ZCodeRelayError("relay_schema_drift")
         except (ZCodeRelayError, OSError) as exc:
             if not self._closed_intentionally:
-                self._failure = (
+                self._record_failure(
                     exc if isinstance(exc, ZCodeRelayError) else RelayClosedError("relay_io_error")
                 )
-                self._failure_event.set()
 
 
 # ZCode Desktop 4.x (CLI 0.18.x) relay V2. Desktop registers itself as a device with the signed-in
@@ -1794,7 +1808,7 @@ class RelayTerminalV2(RelayTerminal):
         *,
         name: str = "AgentTools ZCode bridge",
         load_login: Callable[[], RelayV2Login] = load_relay_v2_login,
-        request_token: Callable[[str, str], str] = request_relay_v2_token,
+        request_token: Callable[[str, str, float], str] = request_relay_v2_token,
         ws_url: Callable[[str], str] | None = None,
         ack_timeout_seconds: float = RELAY_V2_ACK_TIMEOUT_SECONDS,
     ) -> None:
@@ -1808,12 +1822,17 @@ class RelayTerminalV2(RelayTerminal):
         self._last_ack = time.monotonic()
         self.login_identity: tuple[str, ...] = ()
 
-    def connect(self, timeout_seconds: float = 30.0) -> None:
+    def connect(
+        self, timeout_seconds: float = 30.0, *, expected_identity: tuple[str, ...] | None = None
+    ) -> None:
         login = self._load_login()
         self.login_identity = (
             login.endpoint_origin, login.user_id, login.device_sid, login.device_mid
         )
-        token = self._request_token(login.endpoint_origin, login.jwt)
+        if expected_identity is not None and self.login_identity != expected_identity:
+            # Checked before any token is requested, so another account is never contacted.
+            raise ZCodeRelayError("relay_identity_changed")
+        token = self._request_token(login.endpoint_origin, login.jwt, min(15.0, timeout_seconds))
         url = self._ws_url(login.endpoint_origin) + "?" + urllib.parse.urlencode(
             {"token": token, "mid": login.device_mid}
         )
@@ -1824,9 +1843,13 @@ class RelayTerminalV2(RelayTerminal):
         # socket timeout alone cannot bound the handshake. The timer closes the socket instead.
         expired = threading.Event()
         settled = threading.Event()
+        decision = threading.Lock()
 
         def expire() -> None:
-            expired.set()
+            with decision:
+                if settled.is_set():
+                    return
+                expired.set()
             connection.close()
 
         def poll() -> None:
@@ -1882,19 +1905,21 @@ class RelayTerminalV2(RelayTerminal):
                 if poller is None:
                     poller = threading.Thread(target=poll, daemon=True)
                     poller.start()
+            with decision:
+                if expired.is_set():
+                    # The timer fired as the match arrived; the socket is being closed.
+                    raise ZCodeRelayError("relay_auth_timeout")
+                settled.set()
             timer.cancel()
-            settled.set()
             if poller is not None:
-                poller.join(timeout=5.0)
-            if expired.is_set():
-                # The timer fired as the match arrived; the socket is already closed.
-                raise ZCodeRelayError("relay_auth_timeout")
+                poller.join()
         except BaseException:
             connection.close()
             raise
         finally:
             timer.cancel()
             settled.set()
+        connection.set_receive_timeout(ESTABLISHED_RECEIVE_TIMEOUT_SECONDS)
         self._last_ack = time.monotonic()
         self._receiver = threading.Thread(target=self._receive_loop, daemon=True)
         self._receiver.start()
@@ -1940,9 +1965,8 @@ class RelayTerminalV2(RelayTerminal):
         except Exception:
             # A payload handler bug must still end this generation visibly.
             error = RelayClosedError("relay_receiver_failed")
-        if not self._closed_intentionally and not self._failure_event.is_set():
-            self._failure = error
-            self._failure_event.set()
+        if not self._closed_intentionally:
+            self._record_failure(error)
 
 
 def _relay_v2_error(message: Mapping[str, object]) -> ZCodeRelayError:

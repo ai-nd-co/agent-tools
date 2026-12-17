@@ -58,6 +58,9 @@ def supervise(
     failures = 0
     ready_since: float | None = None
     generation: tuple[int, int, str] | None = None
+    # Whether the current generation has reported ready. Only attachment is held to the 60-second
+    # bound; a proved generation that lost the relay owns its own bounded reconnect backoff.
+    proved = False
     next_producer_check = clock() + 10
     attach_deadline = clock() + 60
     while True:
@@ -99,6 +102,7 @@ def supervise(
             host.producer(start=False)
             host.retire()
             generation = None
+            proved = False
             ready_since = None
             attach_deadline = clock() + 60
             continue
@@ -110,6 +114,7 @@ def supervise(
             raise StartupError("bridge_generation_changed")
         generation = observation.generation
         if observation.code == "ready":
+            proved = True
             attach_deadline = clock() + 60
             if ready_since is None:
                 ready_since = clock()
@@ -117,7 +122,7 @@ def supervise(
                 failures = 0
         else:
             ready_since = None
-            if clock() >= attach_deadline:
+            if not (proved and observation.code == "reconnecting") and clock() >= attach_deadline:
                 raise StartupError("bridge_readiness_timeout")
         if clock() >= next_producer_check:
             host.producer(start=False)

@@ -1646,10 +1646,12 @@ def test_relay_reconnect_backoff_is_capped_at_a_minute(
         raise bridge.RelayClosedError("relay_desktop_offline")
 
     monkeypatch.setattr(controller, "_connect", connect)
-    for _ in range(10):
+    delays = []
+    for _ in range(8):
         controller.monitor(0)
+        delays.append(controller._next_reconnect_at - now[0])
         now[0] = controller._next_reconnect_at
-    assert controller._next_reconnect_at - now[0] <= 60.0
+    assert delays == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
     assert controller.fatal is None
 
 

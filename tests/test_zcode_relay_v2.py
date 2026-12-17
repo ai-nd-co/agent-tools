@@ -96,7 +96,7 @@ def _terminal(server: FakeWs2Server, **kwargs: object) -> RelayTerminalV2:
         load_login=lambda: RelayV2Login(
             DEVICE_SID, MID, "https://zcode.z.ai", "user-fixture", "jwt-fixture"
         ),
-        request_token=lambda origin, jwt: TOKEN,
+        request_token=lambda origin, jwt, timeout: TOKEN,
         ws_url=lambda _origin: server.url,
         **kwargs,  # type: ignore[arg-type]
     )
@@ -512,7 +512,7 @@ def test_bridge_uses_relay_v2_for_zcode_4(
         def set_payload_handler(self, _handler: object) -> None:
             return None
 
-        def connect(self, _timeout: float) -> None:
+        def connect(self, _timeout: float, **_kwargs: object) -> None:
             raise Reached
 
         def close(self) -> None:
@@ -590,7 +590,11 @@ class FakeDesktopTerminal:
     def set_payload_handler(self, handler: Callable[[object], None]) -> None:
         self.handler = handler
 
-    def connect(self, timeout_seconds: float = 30.0) -> None:
+    def connect(
+        self, timeout_seconds: float = 30.0, *, expected_identity: tuple[str, ...] | None = None
+    ) -> None:
+        if expected_identity is not None and expected_identity != self.login_identity:
+            raise ZCodeRelayError("relay_identity_changed")
         if self.desktop.pending_invalidation is not None:
             self._push(self.desktop.pending_invalidation)
             self.desktop.pending_invalidation = None
@@ -608,6 +612,7 @@ class FakeDesktopTerminal:
 
     def close(self) -> None:
         self.closed = True
+        self._push(None)
 
     def send_payload(self, payload: Mapping[str, object]) -> None:
         if self.closed or self.failed:
@@ -666,6 +671,8 @@ class FakeDesktopTerminal:
                 while not self._queue:
                     self._ready.wait()
                 payload = self._queue.pop(0)
+            if payload is None:
+                return
             if self.handler is not None and not self.closed:
                 self.handler(payload)
 
@@ -773,7 +780,7 @@ def test_startup_retries_while_desktop_restores_remote_control(
         terminal = real()
         attempts.append(1)
         if len(attempts) < 3:
-            def offline(timeout_seconds: float = 30.0) -> None:
+            def offline(timeout_seconds: float = 30.0, **_kwargs: object) -> None:
                 raise RelayClosedError("relay_desktop_offline")
             terminal.connect = offline  # type: ignore[method-assign]
         return terminal
@@ -798,7 +805,7 @@ def test_startup_does_not_retry_a_credential_failure(
         terminal = FakeDesktopTerminal(desktop)
         attempts.append(1)
 
-        def unavailable(timeout_seconds: float = 30.0) -> None:
+        def unavailable(timeout_seconds: float = 30.0, **_kwargs: object) -> None:
             raise ZCodeRelayError("credential_key_unavailable")
         terminal.connect = unavailable  # type: ignore[method-assign]
         return terminal
@@ -893,3 +900,119 @@ def test_login_refuses_an_unknown_provider(tmp_path: Path) -> None:
 
     with pytest.raises(ZCodeRelayError, match="relay_login_missing"):
         relay.load_relay_v2_login(tmp_path)
+
+
+def test_frames_of_a_previous_bridge_are_dropped_not_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    controller.start()
+    try:
+        old = controller.bridge_identity
+        assert old is not None
+        desktop.terminals[-1].fail(RelayClosedError("relay_io_error"))
+        real = desktop.terminal
+
+        def flushing() -> FakeDesktopTerminal:
+            terminal = real()
+            # Desktop flushes 20 retained frames of the previous bridge at the new terminal.
+            for sequence in range(1, 21):
+                terminal._push({"zcode_type": "rpc-frame", **old.to_wire(), "seq": sequence})
+            return terminal
+
+        monkeypatch.setattr(bridge, "RelayTerminalV2", flushing)
+        controller.monitor(1.0)
+        assert controller.fatal is None
+        assert controller.relay_generation == 2
+    finally:
+        controller.close()
+
+
+def test_a_pending_call_expiring_during_reconnect_does_not_kill_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    controller.start()
+    try:
+        rpc = controller.rpc
+        assert rpc is not None
+        terminal = desktop.terminals[-1]
+        terminal.fail(RelayClosedError("relay_io_error"))
+        offline: list[int] = []
+
+        def down() -> FakeDesktopTerminal:
+            fake = FakeDesktopTerminal(desktop)
+            offline.append(1)
+
+            def refuse(timeout_seconds: float = 30.0, **_kwargs: object) -> None:
+                raise RelayClosedError("relay_desktop_offline")
+            fake.connect = refuse  # type: ignore[method-assign]
+            return fake
+
+        monkeypatch.setattr(bridge, "RelayTerminalV2", down)
+        controller.monitor(1.0)
+        assert offline and controller.fatal is None and controller.rpc is None
+        # The failed generation's calls were retired with an unknown outcome; a late timeout of
+        # its carrier no longer reaches the controller.
+        with pytest.raises(ZCodeRelayError):
+            rpc.call("zcode-task", "createTask", {}, 0.05)
+        assert controller.fatal is None
+        monkeypatch.setattr(bridge, "RelayTerminalV2", desktop.terminal)
+        controller._next_reconnect_at = 0.0
+        controller.monitor(1.0)
+        assert controller.fatal is None and controller.relay_generation == 2
+    finally:
+        controller.close()
+
+
+def test_kicked_during_rpc_setup_is_a_session_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = FakeDesktop(tmp_path.resolve())
+    controller = _v2_controller(tmp_path, monkeypatch, desktop)
+    real = desktop.terminal
+
+    def kicked_at_hello() -> FakeDesktopTerminal:
+        terminal = real()
+        original = terminal._answer
+
+        def answer(protocol: relay.AcknowledgedRelayProtocol, data: bytes) -> None:
+            header, _arguments = relay.decode_message(data)
+            if isinstance(header, list) and header[3] == "helloConversationV4":
+                terminal.fail(RelayConflictError("relay_session_conflict"))
+                return
+            original(protocol, data)
+
+        terminal._answer = answer  # type: ignore[method-assign]
+        return terminal
+
+    monkeypatch.setattr(bridge, "RelayTerminalV2", kicked_at_hello)
+    started = time.monotonic()
+    with pytest.raises(RelayConflictError):
+        controller.start()
+    assert time.monotonic() - started < 40.0
+    controller.close()
+
+
+def test_an_authenticated_socket_gets_the_idle_timeout_not_the_handshake_one() -> None:
+    released = threading.Event()
+
+    def script(server: FakeWs2Server, connection: WebSocketConnection) -> None:
+        server.receive_json(connection)
+        connection.send_json(_ack())
+        released.wait(5.0)
+
+    server = FakeWs2Server(script)
+    terminal = _terminal(server)
+    try:
+        terminal.connect(timeout_seconds=2.0)
+        assert terminal._connection is not None
+        assert terminal._connection._transport.gettimeout() == (
+            relay.ESTABLISHED_RECEIVE_TIMEOUT_SECONDS
+        )
+    finally:
+        released.set()
+        terminal.close()
+        server.close()

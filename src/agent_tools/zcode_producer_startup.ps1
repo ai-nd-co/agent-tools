@@ -58,13 +58,18 @@ function Test-HighOwner($Process) {
 }
 function Get-Proof {
     Assert-Pin
-    $all=@(Get-CimInstance Win32_Process -Filter "Name='ZCode.exe' OR Name='node.exe'")
-    # Electron also uses ZCode.exe for Node app-server children without --type. Desktop 4.x starts
-    # them as `"ZCode.exe" "zcode.cjs" "app-server" ...` from a launcher that exits, so their
-    # parent is gone: a process running zcode.cjs is never the Desktop root.
-    $backendPattern='zcode\.cjs"?\s+"?app-server"?(?:\s|$)'
+    $all=@(Get-CimInstance Win32_Process -Filter "Name='ZCode.exe' OR Name='node.exe' OR Name='zcode-runtime-host.exe'")
+    # Electron also uses ZCode.exe for Node app-server children without --type. Desktop 4.x runs
+    # them as `"<install>\ZCode.exe" "<install>\resources\glm\zcode.cjs" "app-server" ...` under
+    # <install>\resources\tools\runtime-host\zcode-runtime-host.exe, itself a child of a
+    # NodeService host. Their parent is not ZCode.exe, so they are excluded from the Desktop root.
+    $install=Split-Path -Parent $Executable
+    $cli=[regex]::Escape((Join-Path $install 'resources\glm\zcode.cjs'))
+    $runtimeHost=Join-Path $install 'resources\tools\runtime-host\zcode-runtime-host.exe'
+    $backendPattern='^"?[^"]*ZCode\.exe"?\s+"?'+$cli+'"?\s+"?app-server"?(?:\s|$)'
+    $legacyBackendPattern='zcode\.cjs["\s]+app-server(?:\s|$)'
     $zcodeIds=@($all|Where-Object {$_.Name -eq 'ZCode.exe'}|ForEach-Object {$_.ProcessId})
-    $desktops=@($all|Where-Object {$_.Name -eq 'ZCode.exe' -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch 'zcode\.cjs' -and $_.ParentProcessId -notin $zcodeIds})
+    $desktops=@($all|Where-Object {$_.Name -eq 'ZCode.exe' -and $_.CommandLine -notmatch '--type=' -and $_.CommandLine -notmatch $backendPattern -and $_.ParentProcessId -notin $zcodeIds})
     if($desktops.Count -eq 0) {return @{code='producer_absent'}}
     if($desktops.Count -ne 1) {return @{code='producer_ambiguous'}}
     $desktop=$desktops[0]
@@ -72,8 +77,13 @@ function Get-Proof {
     if(-not (Test-HighOwner $desktop)) {return @{code='producer_not_high_owner_session'}}
     $hosts=@($all|Where-Object {$_.ParentProcessId -eq $desktop.ProcessId -and $_.ExecutablePath -eq $Executable -and $_.CommandLine -match 'node\.mojom\.NodeService'})
     if(@($hosts|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
-    # 3.x: app-server under a NodeService host. 4.x: the pinned ZCode.exe running app-server.
-    $children=@($all|Where-Object {$_.CommandLine -match $backendPattern -and ($_.ParentProcessId -in @($hosts.ProcessId) -or $_.ExecutablePath -eq $Executable)})
+    # 3.x: app-server directly under a NodeService host. 4.x: the pinned ZCode.exe running the
+    # pinned CLI's app-server under this Desktop's runtime host, which must be High as well.
+    $runtimeHosts=@($all|Where-Object {$_.ParentProcessId -in @($hosts.ProcessId) -and $_.ExecutablePath -eq $runtimeHost})
+    if(@($runtimeHosts|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
+    $children=@($all|Where-Object {$_.ParentProcessId -in @($hosts.ProcessId) -and $_.ExecutablePath -ne $runtimeHost -and $_.CommandLine -match $legacyBackendPattern})
+    $children+=@($all|Where-Object {$_.ParentProcessId -in @($runtimeHosts.ProcessId) -and
+        $_.ExecutablePath -eq $Executable -and $_.CommandLine -match $backendPattern})
     if($children.Count -eq 0) {return @{code='producer_waiting_backend';desktopPid=[int]$desktop.ProcessId}}
     if(@($children|Where-Object {-not (Test-HighOwner $_)}).Count -gt 0) {return @{code='producer_child_token_unproved'}}
     return @{code='producer_ready';desktopPid=[int]$desktop.ProcessId;backendCount=$children.Count;sessionId=$script:sessionId;high=$true}

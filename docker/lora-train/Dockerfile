@@ -8,28 +8,30 @@
 # torch.compile smoke) is C++.
 #
 # apt reads Ubuntu's archive as of a fixed snapshot (snapshot.ubuntu.com, apt's --snapshot), so a rebuild gets the same
-# gcc and headers; NVIDIA's CUDA apt source is set aside for that step (it has no snapshots, and no CUDA package changes:
-# the base holds libcublas and libnccl, and nothing here depends on them). pip itself is the pinned wheel run.sh uses.
+# gcc and headers: the base's own apt date (its apt layer ran 2026-10-21 ~04:35Z), so the headers match the libraries the
+# base already has and nothing of the base is upgraded (the step fails if any installed package changes version).
+# NVIDIA's CUDA apt source is set aside for that step (it has no snapshots, and no CUDA package changes: the base holds
+# libcublas and libnccl, and nothing here depends on them). pip itself is the pinned wheel run.sh uses.
 #
 # Use (k3s-gpu-cluster, a later PR): image <this>@sha256:... with imagePullSecrets prosell-lora-train-ghcr-pull (the
 # package is private, as the vllm-llmcompressor image); PYTHONPATH=/opt/lora-py; unset LD_LIBRARY_PATH as run.sh does
-# (torch ships its own CUDA libraries); CC is gcc on PATH. No model is baked in. The base's python3.12 must not move
-# (the apt step fails if installing the headers would upgrade it), so the interpreter is the base's.
+# (torch ships its own CUDA libraries); CC is gcc on PATH. No model is baked in.
 FROM ghcr.io/ggml-org/llama.cpp:server-cuda12-b11783@sha256:1bacc872b168d2d10bfd8c220336f5a2cd464c07605936ec146ee5198832ffce
 
-ARG APT_SNAPSHOT=20261201T000000Z
+ARG APT_SNAPSHOT=20261021T040000Z
 
 RUN set -eu; \
-    py_before="$(dpkg-query -W -f='${Version}' python3.12)"; \
+    dpkg-query -W -f='${Package}:${Architecture} ${Version}\n' | sort > /tmp/dpkg-before; \
     mkdir /tmp/apt-aside; \
     for f in /etc/apt/sources.list.d/*; do case "$f" in *ubuntu.sources) ;; *) mv "$f" /tmp/apt-aside/;; esac; done; \
     apt-get update --snapshot "$APT_SNAPSHOT"; \
     apt-get install -y --no-install-recommends --snapshot "$APT_SNAPSHOT" gcc g++ libc6-dev python3.12-dev; \
     mv /tmp/apt-aside/* /etc/apt/sources.list.d/ 2>/dev/null || true; rmdir /tmp/apt-aside; \
     rm -rf /var/lib/apt/lists/*; \
-    py_after="$(dpkg-query -W -f='${Version}' python3.12)"; \
-    echo "python3.12 $py_before -> $py_after"; \
-    [ "$py_before" = "$py_after" ] || { echo "the apt step moved the base's python3.12" >&2; exit 1; }; \
+    dpkg-query -W -f='${Package}:${Architecture} ${Version}\n' | sort > /tmp/dpkg-after; \
+    changed="$(comm -23 /tmp/dpkg-before /tmp/dpkg-after)"; rm -f /tmp/dpkg-before /tmp/dpkg-after; \
+    [ -z "$changed" ] || { echo "the apt step changed base packages:" >&2; echo "$changed" >&2; exit 1; }; \
+    echo "base packages unchanged; python3.12 $(dpkg-query -W -f='${Version}' python3.12)"; \
     gcc --version | head -1; g++ --version | head -1; \
     test -f /usr/include/python3.12/Python.h
 

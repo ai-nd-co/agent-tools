@@ -3,9 +3,9 @@
 # nothing installed at run time.
 #
 # Delivery as the org's other images: the office cluster pulls this image by DIGEST, and its use is a PR in
-# k3s-gpu-cluster that pins the digest this run prints. Feature and draft branches publish too, tagged by commit, so a
-# cluster PR can pin an image before the package merge (only a branch that touches this image's paths builds); :main
-# comes only from refs/heads/main.
+# k3s-gpu-cluster that pins the digest this run prints. Feature branches (and this image's own draft branch) publish
+# too, tagged by commit, so a cluster PR can pin an image before the package merge; :main comes only from
+# refs/heads/main.
 #
 # GitHub-hosted runner on purpose (public repository, no cluster access needed). The base is ~2.6 GB compressed and the
 # baked Python stack ~5 GB (torch and its CUDA wheels), so unused runner toolchains are removed first and the build stops
@@ -16,7 +16,7 @@ name: lora-train image
 
 on:
   push:
-    branches: ['main', 'feat/**', 'draft/**']
+    branches: ['main', 'feat/**', 'draft/lora-train-image']
     paths:
       - 'docker/lora-train/**'
       - '.github/workflows/lora-train-image.yml'
@@ -38,6 +38,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Free disk space
         run: |
@@ -46,8 +48,8 @@ jobs:
             /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup /usr/local/lib/node_modules
           docker system prune -af >/dev/null
           df -h / /var/lib/docker
-          free_gb=$(df -BG --output=avail /var/lib/docker | tail -1 | tr -dc 0-9)
-          [ "$free_gb" -ge 25 ] || { echo "::error::only ${free_gb} GB free for Docker; the build needs about 20 GB"; exit 1; }
+          free_kb=$(df -k --output=avail /var/lib/docker | tail -1 | tr -dc 0-9)
+          [ "$free_kb" -ge $((25 * 1024 * 1024)) ] || { echo "::error::only $((free_kb / 1048576)) GiB free for Docker; the build needs about 20 GiB"; exit 1; }
 
       # The Dockerfile itself fails on a hash mismatch, a missing compiler or header, or a failed import.
       - name: Build

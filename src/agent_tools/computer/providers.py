@@ -857,7 +857,7 @@ def _create_external_process_job() -> _WindowsProcessJob | None:
 
 
 def _windows_process_tree_kernel32() -> Any:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
     kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
     kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     kernel32.Process32FirstW.argtypes = (
@@ -1131,7 +1131,7 @@ def _finalize_external_process_job(process_job: _WindowsProcessJob) -> bool:
 
 
 def _resume_external_process(process: subprocess.Popen[bytes]) -> bool:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
     kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
     kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     kernel32.Thread32First.argtypes = (
@@ -1206,7 +1206,7 @@ def _read_pipe_available(stream: Any) -> tuple[bytes, bool]:
 
 def _read_windows_pipe_available(stream: Any) -> tuple[bytes, bool]:
     msvcrt = importlib.import_module("msvcrt")
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
     kernel32.PeekNamedPipe.argtypes = (
         wintypes.HANDLE,
         wintypes.LPVOID,
@@ -1219,7 +1219,7 @@ def _read_windows_pipe_available(stream: Any) -> tuple[bytes, bool]:
     handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
     available = wintypes.DWORD()
     if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
-        error = ctypes.get_last_error()
+        error = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
         if error in {109, 232}:
             return b"", True
         raise OSError(error, "PeekNamedPipe failed")

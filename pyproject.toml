@@ -29,6 +29,7 @@ dependencies = [
   "numpy>=1.26.0",
   "qrcode>=8.0",
   "pywin32>=311; sys_platform == 'win32'",
+  "tzdata>=2025.2; sys_platform == 'win32'",
 ]
 
 [project.urls]
@@ -85,8 +86,11 @@ include = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "-q"
+addopts = "-q -m 'not desktop'"
 testpaths = ["tests"]
+markers = [
+  "desktop: needs an interactive owner desktop (UI Automation); deselected by default, run with -m desktop",
+]
 
 [tool.ruff]
 line-length = 100
@@ -103,6 +107,18 @@ warn_return_any = true
 strict_equality = true
 pretty = true
 packages = ["agent_tools"]
+
+[[tool.mypy.overrides]]
+module = ["misaki", "misaki.*", "winrt", "winrt.*"]
+ignore_missing_imports = true
+
+# 2026-12-17: zcode_bridge and voice_onboarding are hash-pinned by the ZCode bridge enrollment, so
+# even a typing-only edit forces re-enrollment on the owner's PC. Their mypy errors (16 on Linux,
+# 9 of them also on win32) are fixed with the next bridge release (owner: agent-hub), which also
+# removes this override; check both platforms then.
+[[tool.mypy.overrides]]
+module = ["agent_tools.zcode_bridge", "agent_tools.voice_onboarding"]
+ignore_errors = true
 
 [[tool.mypy.overrides]]
 module = ["kokoro"]

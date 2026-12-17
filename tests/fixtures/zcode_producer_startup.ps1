@@ -1,14 +1,15 @@
 param([string]$Helper,[string]$Scenario,[string]$FixtureRoot)
 $ErrorActionPreference='Stop'
-$env:PSModulePath=Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\WindowsPowerShell\v1.0\Modules'
 $env:NODE_OPTIONS='fixture injection must not reach producer'
 $env:NODE_PATH='C:\fixture\mutable'
 $env:ELECTRON_RUN_AS_NODE='1'
 $global:Task354Launches=0
 $global:Task354FixtureExe=Join-Path $FixtureRoot 'ZCode.exe'
 [IO.File]::WriteAllText($global:Task354FixtureExe,'disposable non-executable identity fixture')
-$hash=(Get-FileHash -LiteralPath $global:Task354FixtureExe -Algorithm SHA256).Hash.ToLowerInvariant()
-if($Scenario -eq 'Hash') {@{hashed=$hash}|ConvertTo-Json -Compress; exit 0}
+# .NET, not Get-FileHash: the inherited PSModulePath stays as the caller left it, so the helper's own
+# reset (zcode_producer_startup.ps1:9) is what makes its cmdlets resolve.
+$hash=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(
+    [IO.File]::ReadAllBytes($global:Task354FixtureExe))).Replace('-','').ToLowerInvariant()
 $owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 function Start-Process { param($FilePath,$WorkingDirectory,$WindowStyle)
     if($env:NODE_OPTIONS -or $env:NODE_PATH -or $env:ELECTRON_RUN_AS_NODE) {throw 'inherited producer injection'}

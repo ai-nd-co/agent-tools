@@ -31,20 +31,25 @@ jobs:
           python -m pip install pytest ruff mypy httpx numpy cryptography qrcode Pillow
 
       # The Windows desktop-control code (the `computer` extra) and the TTS startup lifecycle
-      # import pywin32 and the WinRT projections; their tests run only on this OS.
+      # import pywin32 and the WinRT projections; their tests run only on this OS. tzdata is the
+      # package's own Windows dependency (worklog's Asia/Tashkent), needed here because of --no-deps.
       - name: Install Windows-only dependencies
         if: runner.os == 'Windows'
         run: >
-          python -m pip install "pywin32>=311"
+          python -m pip install "pywin32>=311" "tzdata>=2025.2"
           "winrt-Windows.Foundation>=3.2.1" "winrt-Windows.Foundation.Collections>=3.2.1"
           "winrt-Windows.Globalization>=3.2.1" "winrt-Windows.Graphics.Imaging>=3.2.1"
           "winrt-Windows.Media.Ocr>=3.2.1"
 
+      # `desktop` tests are deselected by default (pyproject addopts); README "Desktop integration tests".
       - name: Run tests
         run: python -m pytest -q
 
+      # Lint and type checks still run when tests fail, so every failure shows on one run.
       - name: Run lint
+        if: ${{ !cancelled() }}
         run: python -m ruff check .
 
       - name: Run type checks
+        if: ${{ !cancelled() }}
         run: python -m mypy src

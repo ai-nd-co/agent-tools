@@ -395,6 +395,7 @@ $window.Add_ContentRendered({{ $focusReplaceText.Tag = 'armed' }})
             vanishing_pattern_path.unlink(missing_ok=True)
 
 
+@pytest.mark.desktop
 def test_real_disposable_focus_resize_set_value_and_invoke(monkeypatch, tmp_path: Path) -> None:
     import win32con
     import win32gui
@@ -722,6 +723,7 @@ def test_real_disposable_focus_resize_set_value_and_invoke(monkeypatch, tmp_path
         assert fresh_readback["text"] == "Fresh replacement fixture"
 
 
+@pytest.mark.desktop
 def test_real_required_focus_replacement_fails_before_value_delivery(
     monkeypatch,
     tmp_path: Path,
@@ -797,6 +799,7 @@ def test_real_required_focus_replacement_fails_before_value_delivery(
         assert readback["text"] == "Fresh focus replacement fixture"
 
 
+@pytest.mark.desktop
 def test_real_disposable_notepad_scroll_direction_percent_and_limits(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -868,6 +871,7 @@ def test_real_disposable_notepad_scroll_direction_percent_and_limits(
     assert leftovers == []
 
 
+@pytest.mark.desktop
 def test_real_phase_a_window_state_and_element_reference_recovery(
     monkeypatch, tmp_path: Path
 ) -> None:
@@ -990,6 +994,7 @@ def test_real_phase_a_window_state_and_element_reference_recovery(
         assert reading["element_ref"].startswith("eref_")
 
 
+@pytest.mark.desktop
 def test_real_generated_worker_reports_final_value_pattern_loss(
     monkeypatch,
     tmp_path: Path,

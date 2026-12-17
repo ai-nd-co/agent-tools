@@ -407,7 +407,7 @@ def _create_kokoro_pipeline(KPipeline: Any, *, lang_code: str, device: str) -> A
         return KPipeline(lang_code=lang_code, repo_id=KOKORO_REPO_ID, device=device)
 
     try:
-        from misaki.espeak import EspeakG2P  # type: ignore[import-untyped]
+        from misaki.espeak import EspeakG2P
     except Exception as exc:
         raise RuntimeError(
             "Kokoro English speech needs either the en_core_web_sm package or the bundled "

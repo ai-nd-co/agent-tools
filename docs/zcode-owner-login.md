@@ -49,7 +49,7 @@ Steps:
 
 Rollback depends on how far the cutover got:
 
-1. While the new config is still in place, stop the new wrapper with the new package's `bootstrap.py stop` and prove the bridge and listener are released. Retire a stale generation under the new config. `runtime-state.json` and `stop-request.json` must be absent before configs are swapped.
+1. While the new config is still in place: if the new wrapper is running, stop it with the new package's `bootstrap.py stop`. If it never started or has already exited, `stop` can return `wrapper_state_invalid` or `wrapper_stale`, and a failed stop does not prove release. In every case, check yourself that the wrapper, bridge and listener are gone. Retire only a stale bridge generation you have proved, under the config it belongs to. `runtime-state.json` and `stop-request.json` must be absent before configs are swapped.
 2. If the new task was installed, disable it, confirm `Query` with the new receipt reports `exactDisabled`, and `RemoveDisabled` it with the new receipt. `InstallDisabled` refuses while a task with the same name exists.
 3. Keep the failed replacement's `config.json` and `workspace-identity.json` in a separate backup, then restore the originals.
 4. If the old task was removed, prepare a fresh receipt for the old package and manifest digest, then `InstallDisabled`, `Query`, enable, start and verify. A receipt root that already holds `registered.xml` is refused. If the old task was never removed, verify its existing registration and reuse it. If a registration is ambiguous or `registered.xml` is missing, inspect it first. Do not overwrite.

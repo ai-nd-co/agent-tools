@@ -1283,7 +1283,12 @@ class WebSocketConnection:
             transport.close()
             raise RelayClosedError("websocket_io_error") from exc
         response = bytearray()
+        # Each recv has the timeout, and a trickling peer must not stretch the whole upgrade.
+        upgrade_deadline = time.monotonic() + timeout_seconds
         while b"\r\n\r\n" not in response:
+            if time.monotonic() > upgrade_deadline:
+                transport.close()
+                raise RelayClosedError("websocket_io_error")
             try:
                 chunk = transport.recv(4096)
             except OSError as exc:

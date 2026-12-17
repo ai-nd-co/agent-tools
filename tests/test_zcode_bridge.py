@@ -1573,7 +1573,7 @@ def test_relay_controller_rejects_calls_while_reconnecting(tmp_path: Path) -> No
     "websocket_upgrade_retryable_429", "websocket_upgrade_retryable_500",
     "websocket_upgrade_retryable_502", "websocket_upgrade_retryable_503",
     "websocket_upgrade_retryable_504", "relay_desktop_offline", "relay_token_retryable_503",
-    "relay_heartbeat_timeout",
+    "relay_heartbeat_timeout", "websocket_peer_closed", "relay_connect_timeout",
 ])
 def test_relay_network_outage_keeps_server_recoverable_without_replaying_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_code: str

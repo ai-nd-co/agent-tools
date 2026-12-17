@@ -101,7 +101,7 @@ LOCAL_SEND_TIMEOUT_SECONDS = 30.0
 START_BUDGET_SECONDS = 50.0
 RECONNECT_TIMEOUT_SECONDS = 15.0
 _TRANSIENT_RELAY_CODES = frozenset({
-    "websocket_closed", "websocket_io_error", "websocket_upgrade_closed",
+    "websocket_closed", "websocket_io_error", "websocket_upgrade_closed", "websocket_peer_closed",
     "relay_closed", "relay_io_error", "relay_auth_timeout", "relay_operation_timeout",
     "relay_heartbeat_timeout", "relay_generation_replaced", "relay_connect_timeout",
     # Relay V2: Desktop's remote control is off, or the relay or token service is down.
@@ -1590,13 +1590,15 @@ class _BridgeRelayController:
             pass
 
     def fail_local_delivery(self) -> None:
-        with self._lock:
-            if self._fatal is None:
-                self._fatal = BridgeError(
-                    "local_delivery_failed",
-                    "An authorized local event could not be delivered safely.",
-                    "Reconnect only after this bridge generation stops.",
-                )
+        # Called from relay callbacks that hold the protocol and channel locks; taking the
+        # controller lock here would invert the order listen() uses. A single attribute write
+        # needs no lock, and the first fatal error is kept.
+        if self._fatal is None:
+            self._fatal = BridgeError(
+                "local_delivery_failed",
+                "An authorized local event could not be delivered safely.",
+                "Reconnect only after this bridge generation stops.",
+            )
 
     def start(self) -> None:
         if self.config.zcode_version not in RELAY_V2_ZCODE_VERSIONS:
@@ -2573,10 +2575,6 @@ class _BridgeHandler(socketserver.BaseRequestHandler):
             headers = _validate_upgrade(head, self.server.service, request)
             if headers is None:
                 return
-            if self.server.service.controller.last_code == "reconnecting":
-                # Admit a new client only with a live relay generation; it retries the upgrade.
-                _http_error(request, 503, "relay_reconnecting")
-                return
             if not self.server.service.claim_client():
                 _http_error(request, 409, "bridge_busy")
                 return
@@ -2701,9 +2699,7 @@ def _http_error(transport: socket.socket | None, status: int, code: str) -> None
     if transport is None:
         return
     body = json.dumps({"error": {"code": code}}, separators=(",", ":")).encode("ascii")
-    reason = {
-        400: "Bad Request", 401: "Unauthorized", 409: "Conflict", 503: "Service Unavailable"
-    }.get(status, "Error")
+    reason = {400: "Bad Request", 401: "Unauthorized", 409: "Conflict"}.get(status, "Error")
     try:
         transport.sendall(
             (

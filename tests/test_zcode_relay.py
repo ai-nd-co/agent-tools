@@ -345,10 +345,13 @@ def test_persisted_relay_identity_loads_v1_pairing(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+@pytest.mark.parametrize(
+    "record", [{}, {"deviceSid": ""}, {"deviceSid": 7}, {"userId": "user-fixture"}]
+)
 def test_persisted_relay_identity_requires_a_real_v2_record_to_name_migration(
-    tmp_path: Path,
+    tmp_path: Path, record: dict[str, object]
 ) -> None:
-    _write_pair_store(tmp_path, {"webRemoteControlRelayV2Device": {}}, {})
+    _write_pair_store(tmp_path, {"webRemoteControlRelayV2Device": record}, {})
 
     with pytest.raises(ZCodeRelayError, match="relay_pair_incomplete"):
         relay.load_persisted_relay_identity(tmp_path)
@@ -536,6 +539,22 @@ def test_channel_timeout_retires_ambiguous_mutation_before_returning_unknown() -
             RelayFrameIdentity("bridge", 2, "recovery"),
             lambda _payload: None,
         )
+
+
+def test_channel_read_timeout_keeps_the_generation_and_ignores_a_late_reply() -> None:
+    protocol = AcknowledgedRelayProtocol(
+        RelayFrameIdentity("bridge", 1, "recovery"), lambda _payload: None
+    )
+    client = ChannelRpcClient(protocol)
+    request_id = client._next_id
+
+    with pytest.raises(ZCodeRelayError, match="channel_read_timeout"):
+        client.call("zcode-task", "listTasks", {}, 0.01, read_only=True)
+
+    assert protocol.degraded_code is None
+    assert client._abort_error is None
+    client._accept(encode_message([201, request_id], []))
+    assert client._abort_error is None and client._pending == {}
 
 
 def test_channel_abort_retires_inflight_mutation_and_reports_unknown() -> None:

@@ -266,6 +266,7 @@ def load_persisted_relay_identity(home: Path | None = None) -> RelayIdentity:
             stored is None
             and isinstance(v2_device, dict)
             and isinstance(v2_device.get("deviceSid"), str)
+            and v2_device["deviceSid"].strip()
         ):
             # ZCode Desktop 4.x moved remote control to the token-based relay V2 and deleted the
             # V1 pass_hash pairing this terminal authenticates with. No digits: the startup
@@ -869,6 +870,8 @@ class ChannelRpcClient:
         command: str,
         argument: object,
         timeout_seconds: float = 120.0,
+        *,
+        read_only: bool = False,
     ) -> object:
         with self._lock:
             if self._abort_error:
@@ -892,6 +895,10 @@ class ChannelRpcClient:
                 if pending.error:
                     raise pending.error
                 return pending.result
+            if read_only:
+                # A read changes nothing remotely, so its unknown outcome needs no retirement:
+                # the pending entry is gone and _accept ignores a late reply to its id.
+                raise ZCodeRelayError("channel_read_timeout")
             # A cancellation would itself be ambiguous and leave a replayable
             # mutation. Retire the whole ordered generation before publishing an
             # unknown outcome, so neither this request nor a later sequence can

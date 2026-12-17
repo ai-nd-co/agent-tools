@@ -228,8 +228,11 @@ def test_startup_helpers_reset_module_path_before_any_command(helper):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="real PowerShell helper/token fixture")
 def test_producer_helper_survives_a_powershell_7_module_path(tmp_path):
-    import ctypes
     import shutil
+
+    import win32api
+    import win32con
+    import win32security
 
     from agent_tools.tts_startup import _windows_system_directory
 
@@ -237,8 +240,15 @@ def test_producer_helper_survives_a_powershell_7_module_path(tmp_path):
     modules = Path(pwsh).resolve().parent / "Modules" if pwsh else None
     if modules is None or not (modules / "Microsoft.PowerShell.Utility").is_dir():
         pytest.skip("PowerShell 7 and its Utility module are not installed")
-    if not ctypes.windll.shell32.IsUserAnAdmin():
-        pytest.skip("the producer helper requires an elevated owner token")
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        owner = win32security.ConvertSidToStringSid(
+            win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        )
+    finally:
+        token.Close()
+    if not _high_owner_session(os.getpid(), owner):
+        pytest.skip("the producer helper requires a High interactive owner session")
     root = Path(__file__).resolve().parents[1]
     # Force the PowerShell 7 module path whatever shell launched pytest; the fixture hashes with
     # .NET and leaves the path alone, so only the helper's own reset lets Get-FileHash resolve.

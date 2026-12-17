@@ -194,16 +194,12 @@ def test_actual_producer_helper_with_disposable_process_observations(
     from agent_tools.tts_startup import _windows_system_directory
 
     root = Path(__file__).resolve().parents[1]
-    powershell = _windows_system_directory() / "WindowsPowerShell/v1.0"
-    # A PowerShell 7 ancestor (the CI shell) leaks its module path into Windows PowerShell
-    # 5.1 and shadows Get-FileHash; pin the system modules as the production scripts do.
-    env = {**os.environ, "PSModulePath": str(powershell / "Modules")}
     result = subprocess.run([
-        str(powershell / "powershell.exe"),
+        str(_windows_system_directory() / "WindowsPowerShell/v1.0/powershell.exe"),
         "-NoProfile", "-File", str(root / "tests/fixtures/zcode_producer_startup.ps1"),
         "-Helper", str(root / "src/agent_tools/zcode_producer_startup.ps1"),
         "-Scenario", scenario, "-FixtureRoot", str(tmp_path),
-    ], capture_output=True, text=True, timeout=30, env=env)
+    ], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     lines = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     assert lines[0]["code"] == code

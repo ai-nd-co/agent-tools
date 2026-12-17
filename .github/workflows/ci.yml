@@ -31,7 +31,8 @@ jobs:
           python -m pip install pytest ruff mypy httpx numpy cryptography qrcode Pillow
 
       # The Windows desktop-control code (the `computer` extra) and the TTS startup lifecycle
-      # import pywin32 and the WinRT projections; their tests run only on this OS.
+      # import pywin32 and the WinRT projections; their tests run only on this OS. tzdata is the
+      # package's own Windows dependency (worklog's Asia/Tashkent), needed here because of --no-deps.
       - name: Install Windows-only dependencies
         if: runner.os == 'Windows'
         run: >

@@ -1,0 +1,83 @@
+# Build, smoke and publish the Prosell sell-check classifier service's runtime image (docker/clf-serve/Dockerfile) to
+# GHCR: python 3.12 and the classifier's pinned environment, CPU only. The model and the code it runs are NOT in the
+# image (the pod fetches them by sha256 pin from the classifier's bucket), so this image changes only when the
+# environment does.
+#
+# Delivery follows the org's usual contract: the office cluster pulls this image by DIGEST; a deploy is a PR in
+# k3s-gpu-cluster changing the pin in terraform/89-prosell-classifier-serve.tf. The run summary prints the digest to pin.
+# Feature branches publish too, tagged by commit, so a cluster PR can pin an image before this package merges.
+#
+# GitHub-hosted runner on purpose: this is a public repository and the build needs no cluster access.
+name: clf-serve image
+
+on:
+  push:
+    branches: ['main', 'feat/**']
+    paths:
+      - 'docker/clf-serve/**'
+      - '.github/workflows/clf-serve-image.yml'
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/ai-nd-co/agent-tools-clf-serve
+
+concurrency:
+  group: clf-serve-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_SHA::12}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          docker build -f docker/clf-serve/Dockerfile -t "$IMAGE:$tag" .
+
+      # The environment must import with no network, as uid 1000, with torch's CPU build and no CUDA, and the wrapper's
+      # standard library pieces must be there: the properties the pod relies on.
+      - name: Smoke
+        run: |
+          set -euo pipefail
+          out=$(docker run --rm --network none "$IMAGE:$TAG" python3 -c '
+          import os, http.server, torch, torchvision, transformers, safetensors, accelerate, PIL, numpy
+          assert os.getuid() == 1000, os.getuid()
+          assert torch.__version__ == "2.9.1+cpu", torch.__version__
+          assert not torch.cuda.is_available()
+          assert transformers.__version__ == "5.24.1", transformers.__version__
+          x = torch.ones(64, 64, dtype=torch.bfloat16) @ torch.ones(64, 64, dtype=torch.bfloat16)
+          assert float(x[0, 0]) == 64.0
+          print("ok", torch.__version__, transformers.__version__)
+          ')
+          echo "$out"
+          echo "$out" | grep -q "^ok 2.9.1+cpu 5.24.1$" || { echo "::error::the environment smoke failed"; exit 1; }
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$TAG"
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            docker tag "$IMAGE:$TAG" "$IMAGE:main"
+            docker push "$IMAGE:main"
+          fi
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+          {
+            echo "## clf-serve image"
+            echo
+            echo "Pin this in k3s-gpu-cluster terraform/89-prosell-classifier-serve.tf:"
+            echo
+            echo '```'
+            echo "$digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$digest"

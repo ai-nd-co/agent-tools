@@ -287,22 +287,21 @@ def _candidate_rank(
     avg_logprob: float,
     hit_cap: bool,
     usable: bool,
-    orig_has_speech: bool,
+    is_original: bool,
     options,  # noqa: ANN001
 ) -> tuple[int, bool, float, float]:
-    """Higher is better; unusable (blank, punctuation-only, or silence-like) retries never erase
-    real speech.
+    """Higher is better; unusable retries never replace the original decode.
 
     Tiers:
       2: usable speech, cr ok, not truncated (best)
-      1: usable speech, cr ok, truncated — OR non-speech when original had no speech
+      1: usable speech, cr ok, truncated — OR original non-speech decode
       0: usable speech, repetitive (cr > threshold)
-     -1: unusable retry when the original had speech (never replaces real speech)
+     -1: unusable retry (blank, punctuation-only, or silence-like) — never beats original
     """
     if not usable:
-        if orig_has_speech:
-            return (-1, False, avg_logprob, -cr)
-        return (1, True, avg_logprob, -cr)
+        if is_original:
+            return (1, True, avg_logprob, -cr)
+        return (-1, False, avg_logprob, -cr)
     cr_ok = (
         options.compression_ratio_threshold is None or cr <= options.compression_ratio_threshold
     )
@@ -418,6 +417,15 @@ def with_batched_fallback(orig: Callable) -> Callable:
                 orig_cap = _hit_cap(len(base_prompt), len(orig_tokens), max_length)
                 reasons = _fallback_reasons(orig_cr, orig_lp, orig_nsp, orig_cap, options)
             except Exception as exc:  # noqa: BLE001 - never discard a succeeded batch
+                if _is_resource_error(exc):
+                    logger.warning(
+                        "whisper fallback: chunk %d/%d analysis hit resource error (%s); "
+                        "stopping optional retries for batch",
+                        idx + 1,
+                        len(outputs),
+                        type(exc).__name__,
+                    )
+                    break
                 logger.warning(
                     "whisper fallback: chunk %d/%d analysis failed (%s)",
                     idx + 1,
@@ -551,7 +559,7 @@ def with_batched_fallback(orig: Callable) -> Callable:
 
             best_src, best_toks, best_lp, best_nsp, best_cr, _best_cap, _best_u = max(
                 candidates,
-                key=lambda c: _candidate_rank(c[4], c[2], c[5], c[6], orig_has_speech, options),
+                key=lambda c: _candidate_rank(c[4], c[2], c[5], c[6], c[0] == "original", options),
             )
             outputs[idx] = {
                 "avg_logprob": best_lp,

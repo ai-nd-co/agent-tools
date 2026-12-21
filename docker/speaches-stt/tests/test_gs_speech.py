@@ -447,6 +447,19 @@ class BatchedFallbackTest(unittest.TestCase):
         self.assertEqual(len(calls4), 2)
         self.assertEqual(out4[0]["tokens"], [999])
 
+        # Case 5 (Codex r3 P2): unusable silence-like retry must not inject words into a
+        # non-speech original (repetitive punctuation exceeding CR threshold).
+        orig_punct = [{"avg_logprob": -1.70, "no_speech_prob": 0.85, "tokens": [500] * 100}]
+        wrapped_punct = ext.with_batched_fallback(
+            lambda self, f, t, o: ("batch_enc", list(orig_punct))
+        )
+        pipe5, calls5, _ = self._pipeline(
+            [([501], -1.50, 0.85, ext.compression_ratio("quiet ghost"))]
+        )
+        _, out5 = wrapped_punct(pipe5, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls5), 1)
+        self.assertEqual(out5[0]["tokens"], [500] * 100)
+
     def test_retry_exceptions_are_isolated_per_chunk(self) -> None:
         # Codex P2 regression: failure in encode/temp/penalized must not abort clean chunks.
         vocab = {1: "Clean first chunk.", 2: "пред", 3: "Recovered after temp error.", 4: "пред!"}
@@ -511,6 +524,25 @@ class BatchedFallbackTest(unittest.TestCase):
             self.assertEqual(out, orig_out)
             self.assertIn("stopping optional retries for batch", "\n".join(logs.output))
             self.assertNotIn("out of memory", "\n".join(logs.output))  # exception text not logged
+
+        # Codex r3 P2: MemoryError during chunk 1 analysis must stop chunk 2 recovery too.
+        class _OomTok:
+            language = 50259
+            sot_sequence = (50258, 50259, 50359)
+
+            def decode(self, tokens: list[int]) -> str:
+                raise MemoryError("oom during decode")
+
+            def encode(self, text: str) -> list[int]:
+                return []
+
+        pipe_oom, calls_oom, enc_oom = self._pipeline([])
+        with self.assertLogs("gs_speech", level="WARNING") as logs:
+            _, out_oom = wrapped(pipe_oom, features, _OomTok(), self._options())
+        self.assertEqual(calls_oom, [])
+        self.assertEqual(enc_oom, [])
+        self.assertEqual(out_oom, orig_out)
+        self.assertIn("analysis hit resource error (MemoryError)", "\n".join(logs.output))
 
         # String initial_prompt also works cleanly during fallback.
         vocab2 = {2: "пред", 3: "clean"}

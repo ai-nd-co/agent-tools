@@ -25,7 +25,8 @@ Correction mode: the extra header `X-GS-Correct: context` (with `X-GS-Punctuate:
 model also to fix misheard words, names above all, using the chat's recent messages from
 `X-GS-Context` (standard base64 of UTF-8 text, at most 4,000 characters; when invalid it is ignored,
 when longer only its end is kept, and it is never logged). The pass then runs on any transcript of
-at least GS_PUNCT_CORRECT_MIN_WORDS (3) words. The word guard is replaced by a looser one against
+at least GS_PUNCT_CORRECT_MIN_WORDS (3) and at most GS_PUNCT_MAX_WORDS (600) words. The word guard
+is replaced by a looser one against
 rewriting: the answer is aligned with the transcript (difflib on lower-case tokens without edge
 punctuation; tokens with a digit keep everything but sentence marks), and at most max(2, 10%) of
 the transcript's tokens may be dropped and as many added, and the answer must keep at least half
@@ -57,7 +58,8 @@ return before it is cancelled (also if the request itself is cancelled). One LLM
 GS_PUNCT_TIMEOUT_S (60) including the wait. A client that disconnects meanwhile cancels its pass.
 
 Env: GS_PUNCT_URL (chat completions URL; unset = off), GS_PUNCT_MODEL, GS_PUNCT_TIMEOUT_S,
-GS_PUNCT_MIN_RUN, GS_PUNCT_PARAGRAPH_MIN_WORDS, GS_PUNCT_MAX_WORDS (3000), GS_PUNCT_MAX_BYTES
+GS_PUNCT_MIN_RUN, GS_PUNCT_PARAGRAPH_MIN_WORDS, GS_PUNCT_MAX_WORDS (600; single-shot pass over
+longer notes times out at GS_PUNCT_TIMEOUT_S=15 and wastes GPU0 time), GS_PUNCT_MAX_BYTES
 (8 MiB), GS_PUNCT_MAX_WAITING, GS_PUNCT_APP_GRACE_S, GS_PUNCT_CORRECT_MIN_WORDS (0 = mode off).
 """
 
@@ -215,7 +217,7 @@ FRACTIONS = frozenset(
     "пол четверть четверти треть трети".split()
 )
 # Never in a note, so a text past these is passed on unstripped: the longest of the 40 test notes
-# has 1,897 characters, and 3,000 words (GS_PUNCT_MAX_WORDS) of speech are about 20,000.
+# has 1,897 characters, and even 3,000 words (a generous custom GS_PUNCT_MAX_WORDS) are ~20,000.
 STRIP_MAX_CHARS = 50_000
 STRIP_MAX_SPACE = 1_000
 APOSTROPHES = str.maketrans(dict.fromkeys("\u2018\u2019\u02bc\u02b9\u00b4\u0060\u2032\uff07", "'"))
@@ -716,7 +718,7 @@ class Punctuate:
         timeout: float = 60.0,
         min_run: int = 40,
         paragraph_min_words: int = 80,
-        max_words: int = 3000,
+        max_words: int = 600,
         max_bytes: int = 8 * 1024 * 1024,
         max_waiting: int = 2,
         app_grace: float = 5.0,
@@ -903,7 +905,10 @@ class Punctuate:
         )
         if context is not None:
             wanted = wanted or len(tokens) >= self.correct_min_words
-        if not tokens or len(tokens) > self.max_words or not wanted:
+        if not tokens or not wanted:
+            return "skipped", body
+        if len(tokens) > self.max_words:
+            logger.info("punct: skipped, %d words (max %d)", len(tokens), self.max_words)
             return "skipped", body
         if self._lock is None:
             self._lock = asyncio.Lock()
@@ -1054,7 +1059,7 @@ def wrap(app, env: Mapping[str, str]):  # noqa: ANN001, ANN201
         timeout=float(env.get("GS_PUNCT_TIMEOUT_S", "60")),
         min_run=int(env.get("GS_PUNCT_MIN_RUN", "40")),
         paragraph_min_words=int(env.get("GS_PUNCT_PARAGRAPH_MIN_WORDS", "80")),
-        max_words=int(env.get("GS_PUNCT_MAX_WORDS", "3000")),
+        max_words=int(env.get("GS_PUNCT_MAX_WORDS", "600")),
         max_bytes=int(env.get("GS_PUNCT_MAX_BYTES", str(8 * 1024 * 1024))),
         max_waiting=int(env.get("GS_PUNCT_MAX_WAITING", "2")),
         app_grace=float(env.get("GS_PUNCT_APP_GRACE_S", "5")),

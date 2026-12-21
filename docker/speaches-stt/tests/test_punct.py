@@ -200,9 +200,40 @@ class Wrapper(unittest.TestCase):
     def test_wrap_is_off_without_url(self) -> None:
         app = whisper_app({"text": "x"})
         self.assertIs(punct.wrap(app, {}), app)
-        self.assertIsInstance(
-            punct.wrap(app, {"GS_PUNCT_URL": "http://llm/v1/chat/completions"}), punct.Punctuate
+        wrapped = punct.wrap(app, {"GS_PUNCT_URL": "http://llm/v1/chat/completions"})
+        self.assertIsInstance(wrapped, punct.Punctuate)
+        self.assertEqual(wrapped.max_words, 600)
+        custom = punct.wrap(
+            app, {"GS_PUNCT_URL": "http://llm/v1/chat/completions", "GS_PUNCT_MAX_WORDS": "1200"}
         )
+        self.assertEqual(custom.max_words, 1200)
+
+    def test_long_transcript_above_max_words_is_skipped_without_calling_llm(self) -> None:
+        long_text = " ".join(f"word{i}" for i in range(601))
+        fake = Fake()
+        with self.assertLogs("gs_speech.punct", level="INFO") as logs:
+            r = call(punct.Punctuate(whisper_app({"text": long_text}), fake))
+        self.assertEqual(r.headers["x-gs-punctuated"], "skipped")
+        self.assertEqual(r.json(), {"text": long_text})
+        self.assertEqual(fake.calls, [])
+        self.assertIn("punct: skipped, 601 words (max 600)", "\n".join(logs.output))
+        self.assertNotIn("word0", "\n".join(logs.output))
+
+        # At exactly 600 words, the pass still runs.
+        at_limit = " ".join(f"word{i}" for i in range(600))
+        punct_at_limit = " ".join(f"Word{i}." for i in range(600))
+        r2 = call(punct.Punctuate(whisper_app({"text": at_limit}), Fake(punct_at_limit)))
+        self.assertEqual(r2.headers["x-gs-punctuated"], "applied")
+
+        # In correction mode too, >600 words skips both LLM and sound stripping.
+        long_um = "um " + " ".join(f"word{i}" for i in range(600))
+        fake_c = Fake("ignored")
+        r3 = call_correct(
+            punct.Punctuate(whisper_app({"text": long_um, "language": "en"}), fake, correct=fake_c)
+        )
+        self.assertEqual(r3.headers["x-gs-punctuated"], "skipped")
+        self.assertEqual(r3.json()["text"], long_um)
+        self.assertEqual(fake_c.calls, [])
 
 
 def raw_call(app, receive_script, timeout: float = 5.0):  # noqa: ANN001, ANN201

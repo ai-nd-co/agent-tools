@@ -18,6 +18,13 @@ may be another team's service. So:
   whisper's default is 8). Measured at int8: one 26-minute file took the container from 2,706 to
   5,746 MiB for the 17 s of its decode at 8. On a shared card the transient is the budget, so the
   deployment sets a smaller value; only long recordings get slower. Unset means faster-whisper's.
+- GS_WHISPER_FALLBACK (default 1): per-chunk repetition/fallback guard for BatchedInferencePipeline.
+  faster-whisper 1.1.1's batched pipeline truncates temperatures to `[0.0]` and never checks
+  `compression_ratio_threshold`, `log_prob_threshold`, or token-cap truncation, so a stammer or
+  noisy chunk can enter a repetition loop until Whisper's 448-token cap and drop the rest of the
+  30 s window. When enabled, clean chunks keep full batched speed and VRAM ceiling, while any bad
+  chunk is re-decoded individually through `WhisperModel.generate_with_fallback` at escalating
+  temperatures (and a last-resort penalized pass if it still loops or hits the token cap).
 - GS_MAX_BODY_BYTES (default 32 MiB), GS_MAX_PENDING (16), GS_UPLOAD_TIMEOUT_S (120),
   GS_SEND_TIMEOUT_S (60): the bounds Admission puts on what it buffers and waits for (see the
   class). 180 s of 16 kHz mono WAV is 5.8 MB.
@@ -43,6 +50,7 @@ the file's hash changed, so these wrap the classes' methods after that has happe
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import hmac
 import inspect
@@ -51,6 +59,7 @@ import os
 import re
 import threading
 import time
+import zlib
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -175,6 +184,208 @@ def with_batch_size(orig: Callable, batch_size: int) -> Callable:
         return orig(self, *args, **kwargs)
 
     return transcribe
+
+
+FALLBACK_TEMPERATURES = (0.2, 0.4, 0.6, 0.8, 1.0)
+PENALIZED_TEMPERATURES = (0.0, 0.2, 0.4, 0.6)
+FALLBACK_REPETITION_PENALTY = 1.1
+FALLBACK_NO_REPEAT_NGRAM = 5
+FALLBACK_TOKEN_CAP_MARGIN = 4
+
+
+def parse_bool(raw: str | None, *, default: bool = True) -> bool:
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value: {raw!r}")
+
+
+def compression_ratio(text: str) -> float:
+    """Same zlib ratio as faster_whisper.transcribe.get_compression_ratio."""
+    text_bytes = text.encode("utf-8")
+    return len(text_bytes) / len(zlib.compress(text_bytes))
+
+
+def _hit_cap(prompt_len: int, token_count: int, max_length: int) -> bool:
+    if max_length <= prompt_len:
+        return False
+    budget = max_length - prompt_len
+    margin = min(FALLBACK_TOKEN_CAP_MARGIN, max(0, budget // 10))
+    return token_count >= budget - margin
+
+
+def _fallback_reasons(
+    cr: float,
+    avg_logprob: float,
+    no_speech_prob: float,
+    hit_cap: bool,
+    options,  # noqa: ANN001
+) -> list[str]:
+    """Why a batched chunk needs per-chunk fallback (empty list means clean)."""
+    reasons: list[str] = []
+    if options.compression_ratio_threshold is not None and cr > options.compression_ratio_threshold:
+        reasons.append("cr")
+    if hit_cap:
+        reasons.append("cap")
+    low_lp = options.log_prob_threshold is not None and avg_logprob < options.log_prob_threshold
+    is_silence = (
+        options.no_speech_threshold is not None
+        and no_speech_prob > options.no_speech_threshold
+        and low_lp
+    )
+    if low_lp and not is_silence:
+        reasons.append("lp")
+    return reasons
+
+
+def _candidate_rank(
+    cr: float,
+    avg_logprob: float,
+    hit_cap: bool,
+    options,  # noqa: ANN001
+) -> tuple[int, bool, float, float]:
+    """Higher is better: clean (cr ok, not truncated) > non-repetitive > repetitive."""
+    cr_ok = (
+        options.compression_ratio_threshold is None or cr <= options.compression_ratio_threshold
+    )
+    lp_ok = options.log_prob_threshold is None or avg_logprob >= options.log_prob_threshold
+    if cr_ok and not hit_cap:
+        return (2, lp_ok, avg_logprob, -cr)
+    if cr_ok:
+        return (1, lp_ok, avg_logprob, -cr)
+    return (0, not hit_cap, -cr, avg_logprob)
+
+
+def _base_prompt(model, tokenizer, options) -> list[int]:  # noqa: ANN001
+    if options.initial_prompt is None:
+        prev_tokens: list[int] = []
+    elif isinstance(options.initial_prompt, str):
+        prev_tokens = list(tokenizer.encode(options.initial_prompt))
+    else:
+        prev_tokens = list(options.initial_prompt)
+    return list(
+        model.get_prompt(
+            tokenizer,
+            previous_tokens=prev_tokens,
+            without_timestamps=options.without_timestamps,
+            prefix=options.prefix,
+            hotwords=options.hotwords,
+        )
+    )
+
+
+def _chunk_prompt(model, tokenizer, options, base_prompt: list[int], chunk_enc) -> list[int]:  # noqa: ANN001
+    if not options.multilingual:
+        return base_prompt
+    prompt = list(base_prompt)
+    lang_tok = tokenizer.tokenizer.token_to_id(model.model.detect_language(chunk_enc)[0][0][0])
+    prompt[prompt.index(tokenizer.language)] = lang_tok
+    return prompt
+
+
+def with_batched_fallback(orig: Callable) -> Callable:
+    """Wraps BatchedInferencePipeline.generate_segment_batched with per-chunk fallback.
+
+    Clean chunks stay on the fast batched decode with zero extra GPU work. Any chunk that triggers
+    compression-ratio, token-cap, or non-silence low-logprob thresholds is re-encoded and retried
+    individually via `self.model.generate_with_fallback` at escalating temperatures, with a
+    last-resort penalized pass if it still loops or hits the token cap.
+    """
+
+    @functools.wraps(orig)
+    def generate_segment_batched(self, features, tokenizer, options):  # noqa: ANN001, ANN202
+        encoder_output, outputs = orig(self, features, tokenizer, options)
+        if not outputs:
+            return encoder_output, outputs
+
+        base_prompt = _base_prompt(self.model, tokenizer, options)
+        max_length = (
+            len(base_prompt) + options.max_new_tokens
+            if options.max_new_tokens is not None
+            else self.model.max_length
+        )
+
+        for idx, item in enumerate(outputs):
+            orig_tokens = list(item["tokens"])
+            orig_lp = float(item["avg_logprob"])
+            orig_nsp = float(item["no_speech_prob"])
+            orig_cr = compression_ratio(tokenizer.decode(orig_tokens).strip())
+            orig_cap = _hit_cap(len(base_prompt), len(orig_tokens), max_length)
+            reasons = _fallback_reasons(orig_cr, orig_lp, orig_nsp, orig_cap, options)
+            if not reasons:
+                continue
+
+            chunk_enc = self.model.encode(features[idx])
+            chunk_prompt = _chunk_prompt(self.model, tokenizer, options, base_prompt, chunk_enc)
+
+            candidates: list[tuple[str, list[int], float, float, float, bool]] = [
+                ("original", orig_tokens, orig_lp, orig_nsp, orig_cr, orig_cap)
+            ]
+
+            t0 = options.temperatures[0] if options.temperatures else 0.0
+            fallback_temps = [t for t in FALLBACK_TEMPERATURES if t > t0] or [
+                max(t0, FALLBACK_TEMPERATURES[-1])
+            ]
+            temp_opts = dataclasses.replace(options, temperatures=fallback_temps)
+            res1, lp1, _t1, cr1 = self.model.generate_with_fallback(
+                chunk_enc, chunk_prompt, tokenizer, temp_opts
+            )
+            toks1 = list(res1.sequences_ids[0])
+            cap1 = _hit_cap(len(chunk_prompt), len(toks1), max_length)
+            candidates.append(
+                ("temp", toks1, float(lp1), float(res1.no_speech_prob), float(cr1), cap1)
+            )
+
+            still_looping = (
+                options.compression_ratio_threshold is not None
+                and cr1 > options.compression_ratio_threshold
+            ) or cap1
+            if still_looping:
+                pen_opts = dataclasses.replace(
+                    options,
+                    temperatures=list(PENALIZED_TEMPERATURES),
+                    repetition_penalty=max(options.repetition_penalty, FALLBACK_REPETITION_PENALTY),
+                    no_repeat_ngram_size=options.no_repeat_ngram_size or FALLBACK_NO_REPEAT_NGRAM,
+                )
+                res2, lp2, _t2, cr2 = self.model.generate_with_fallback(
+                    chunk_enc, chunk_prompt, tokenizer, pen_opts
+                )
+                toks2 = list(res2.sequences_ids[0])
+                cap2 = _hit_cap(len(chunk_prompt), len(toks2), max_length)
+                candidates.append(
+                    ("penalized", toks2, float(lp2), float(res2.no_speech_prob), float(cr2), cap2)
+                )
+
+            best_src, best_toks, best_lp, best_nsp, best_cr, _best_cap = max(
+                candidates, key=lambda c: _candidate_rank(c[4], c[2], c[5], options)
+            )
+            outputs[idx] = {
+                "avg_logprob": best_lp,
+                "no_speech_prob": best_nsp,
+                "tokens": best_toks,
+            }
+            logger.warning(
+                "whisper fallback: chunk %d/%d retried (%s -> %s; cr %.2f->%.2f, "
+                "lp %.2f->%.2f, tok %d->%d)",
+                idx + 1,
+                len(outputs),
+                "+".join(reasons),
+                best_src,
+                orig_cr,
+                best_cr,
+                orig_lp,
+                best_lp,
+                len(orig_tokens),
+                len(best_toks),
+            )
+
+        return encoder_output, outputs
+
+    return generate_segment_batched
 
 
 def refuse_unless_allowed(allow: frozenset[str] | None, model_id: str) -> None:
@@ -372,12 +583,18 @@ class _TooLarge(Exception):  # noqa: N818
 
 class State:
     def __init__(
-        self, permits: int, limits: dict, allow: frozenset[str] | None, langs: frozenset[str] | None
+        self,
+        permits: int,
+        limits: dict,
+        allow: frozenset[str] | None,
+        langs: frozenset[str] | None,
+        fallback: bool = True,
     ) -> None:
         self.permits = permits
         self.limits = limits
         self.allow = allow
         self.langs = langs
+        self.fallback = fallback
 
 
 STATE: State | None = None
@@ -416,6 +633,14 @@ def install(env: Mapping[str, str] | None = None) -> State:
 
         BatchedInferencePipeline.transcribe = with_batch_size(
             BatchedInferencePipeline.transcribe, batch_size
+        )
+
+    fallback = parse_bool(env.get("GS_WHISPER_FALLBACK"), default=True)
+    if fallback:
+        from faster_whisper import BatchedInferencePipeline
+
+        BatchedInferencePipeline.generate_segment_batched = with_batched_fallback(
+            BatchedInferencePipeline.generate_segment_batched
         )
 
     m = WhisperModelManager
@@ -458,12 +683,13 @@ def install(env: Mapping[str, str] | None = None) -> State:
         ExecutorRegistry.download_model_by_id = download_model_by_id
 
     setattr(WhisperModelManager, _INSTALLED_MARK, True)
-    STATE = State(permits, limits, allow, langs)
+    STATE = State(permits, limits, allow, langs, fallback=fallback)
     logger.info(
-        "gs_speech: whisper permits %d; batch size %s; limits %s; model allowlist %s;"
+        "gs_speech: whisper permits %d; batch size %s; fallback %s; limits %s; model allowlist %s;"
         " transcription languages %s",
         permits,
         batch_size or "default",
+        "on" if fallback else "off",
         limits,
         "off" if allow is None else sorted(allow),
         "any" if langs is None else sorted(langs),

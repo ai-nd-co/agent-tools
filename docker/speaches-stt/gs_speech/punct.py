@@ -57,7 +57,8 @@ return before it is cancelled (also if the request itself is cancelled). One LLM
 GS_PUNCT_TIMEOUT_S (60) including the wait. A client that disconnects meanwhile cancels its pass.
 
 Env: GS_PUNCT_URL (chat completions URL; unset = off), GS_PUNCT_MODEL, GS_PUNCT_TIMEOUT_S,
-GS_PUNCT_MIN_RUN, GS_PUNCT_PARAGRAPH_MIN_WORDS, GS_PUNCT_MAX_WORDS (3000), GS_PUNCT_MAX_BYTES
+GS_PUNCT_MIN_RUN, GS_PUNCT_PARAGRAPH_MIN_WORDS, GS_PUNCT_MAX_WORDS (600; single-shot pass over
+longer notes times out at GS_PUNCT_TIMEOUT_S=15 and wastes GPU0 time), GS_PUNCT_MAX_BYTES
 (8 MiB), GS_PUNCT_MAX_WAITING, GS_PUNCT_APP_GRACE_S, GS_PUNCT_CORRECT_MIN_WORDS (0 = mode off).
 """
 
@@ -716,7 +717,7 @@ class Punctuate:
         timeout: float = 60.0,
         min_run: int = 40,
         paragraph_min_words: int = 80,
-        max_words: int = 3000,
+        max_words: int = 600,
         max_bytes: int = 8 * 1024 * 1024,
         max_waiting: int = 2,
         app_grace: float = 5.0,
@@ -903,7 +904,10 @@ class Punctuate:
         )
         if context is not None:
             wanted = wanted or len(tokens) >= self.correct_min_words
-        if not tokens or len(tokens) > self.max_words or not wanted:
+        if not tokens or not wanted:
+            return "skipped", body
+        if len(tokens) > self.max_words:
+            logger.info("punct: skipped, %d words (max %d)", len(tokens), self.max_words)
             return "skipped", body
         if self._lock is None:
             self._lock = asyncio.Lock()
@@ -1054,7 +1058,7 @@ def wrap(app, env: Mapping[str, str]):  # noqa: ANN001, ANN201
         timeout=float(env.get("GS_PUNCT_TIMEOUT_S", "60")),
         min_run=int(env.get("GS_PUNCT_MIN_RUN", "40")),
         paragraph_min_words=int(env.get("GS_PUNCT_PARAGRAPH_MIN_WORDS", "80")),
-        max_words=int(env.get("GS_PUNCT_MAX_WORDS", "3000")),
+        max_words=int(env.get("GS_PUNCT_MAX_WORDS", "600")),
         max_bytes=int(env.get("GS_PUNCT_MAX_BYTES", str(8 * 1024 * 1024))),
         max_waiting=int(env.get("GS_PUNCT_MAX_WAITING", "2")),
         app_grace=float(env.get("GS_PUNCT_APP_GRACE_S", "5")),

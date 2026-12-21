@@ -25,7 +25,8 @@ Correction mode: the extra header `X-GS-Correct: context` (with `X-GS-Punctuate:
 model also to fix misheard words, names above all, using the chat's recent messages from
 `X-GS-Context` (standard base64 of UTF-8 text, at most 4,000 characters; when invalid it is ignored,
 when longer only its end is kept, and it is never logged). The pass then runs on any transcript of
-at least GS_PUNCT_CORRECT_MIN_WORDS (3) words. The word guard is replaced by a looser one against
+at least GS_PUNCT_CORRECT_MIN_WORDS (3) and at most GS_PUNCT_MAX_WORDS (600) words. The word guard
+is replaced by a looser one against
 rewriting: the answer is aligned with the transcript (difflib on lower-case tokens without edge
 punctuation; tokens with a digit keep everything but sentence marks), and at most max(2, 10%) of
 the transcript's tokens may be dropped and as many added, and the answer must keep at least half
@@ -216,7 +217,7 @@ FRACTIONS = frozenset(
     "пол четверть четверти треть трети".split()
 )
 # Never in a note, so a text past these is passed on unstripped: the longest of the 40 test notes
-# has 1,897 characters, and 3,000 words (GS_PUNCT_MAX_WORDS) of speech are about 20,000.
+# has 1,897 characters, and even 3,000 words (a generous custom GS_PUNCT_MAX_WORDS) are ~20,000.
 STRIP_MAX_CHARS = 50_000
 STRIP_MAX_SPACE = 1_000
 APOSTROPHES = str.maketrans(dict.fromkeys("\u2018\u2019\u02bc\u02b9\u00b4\u0060\u2032\uff07", "'"))

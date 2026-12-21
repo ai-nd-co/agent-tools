@@ -22,9 +22,10 @@ may be another team's service. So:
   faster-whisper 1.1.1's batched pipeline truncates temperatures to `[0.0]` and never checks
   `compression_ratio_threshold`, `log_prob_threshold`, or token-cap truncation, so a stammer or
   noisy chunk can enter a repetition loop until Whisper's 448-token cap and drop the rest of the
-  30 s window. When enabled, clean chunks keep full batched speed and VRAM ceiling, while any bad
-  chunk is re-decoded individually through `WhisperModel.generate_with_fallback` at escalating
-  temperatures (and a last-resort penalized pass if it still loops or hits the token cap).
+  30 s window. When enabled, clean chunks keep the fast batched decode with zero extra GPU work,
+  while any bad chunk is re-decoded individually through `WhisperModel.generate_with_fallback` at
+  escalating temperatures (and a last-resort penalized pass if it still loops, hits the token cap,
+  or returns blank output for non-empty speech). Recoverable retry errors are isolated per chunk.
 - GS_MAX_BODY_BYTES (default 32 MiB), GS_MAX_PENDING (16), GS_UPLOAD_TIMEOUT_S (120),
   GS_SEND_TIMEOUT_S (60): the bounds Admission puts on what it buffers and waits for (see the
   class). 180 s of 16 kHz mono WAV is 5.8 MB.
@@ -211,11 +212,13 @@ def compression_ratio(text: str) -> float:
 
 
 def _hit_cap(prompt_len: int, token_count: int, max_length: int) -> bool:
+    """True when generated tokens reach within 4 tokens of max_length (or full budget if <=4)."""
     if max_length <= prompt_len:
         return False
     budget = max_length - prompt_len
-    margin = min(FALLBACK_TOKEN_CAP_MARGIN, max(0, budget // 10))
-    return token_count >= budget - margin
+    if budget <= FALLBACK_TOKEN_CAP_MARGIN:
+        return token_count >= budget
+    return token_count >= budget - FALLBACK_TOKEN_CAP_MARGIN
 
 
 def _fallback_reasons(
@@ -246,9 +249,22 @@ def _candidate_rank(
     cr: float,
     avg_logprob: float,
     hit_cap: bool,
+    non_empty: bool,
+    orig_non_empty: bool,
     options,  # noqa: ANN001
 ) -> tuple[int, bool, float, float]:
-    """Higher is better: clean (cr ok, not truncated) > non-repetitive > repetitive."""
+    """Higher is better; blank retries never erase non-empty speech.
+
+    Tiers:
+      2: non-empty, cr ok, not truncated (best)
+      1: non-empty, cr ok, truncated — OR blank when the original was already blank
+      0: non-empty, repetitive (cr > threshold)
+     -1: blank retry when the original had speech (never replaces non-empty speech)
+    """
+    if not non_empty:
+        if orig_non_empty:
+            return (-1, False, avg_logprob, -cr)
+        return (1, True, avg_logprob, -cr)
     cr_ok = (
         options.compression_ratio_threshold is None or cr <= options.compression_ratio_threshold
     )
@@ -278,13 +294,49 @@ def _base_prompt(model, tokenizer, options) -> list[int]:  # noqa: ANN001
     )
 
 
+def _language_token_index(prompt: list[int], tokenizer) -> int:  # noqa: ANN001
+    """Index of the SOT language token in `prompt` (skips tokens inside initial_prompt)."""
+    sot_seq = list(getattr(tokenizer, "sot_sequence", ()))
+    if sot_seq and tokenizer.language in sot_seq:
+        offset = sot_seq.index(tokenizer.language)
+        for i in range(len(prompt) - len(sot_seq), -1, -1):
+            if prompt[i : i + len(sot_seq)] == sot_seq:
+                return i + offset
+    for i in range(len(prompt) - 1, -1, -1):
+        if prompt[i] == tokenizer.language:
+            return i
+    return prompt.index(tokenizer.language)
+
+
 def _chunk_prompt(model, tokenizer, options, base_prompt: list[int], chunk_enc) -> list[int]:  # noqa: ANN001
     if not options.multilingual:
         return base_prompt
     prompt = list(base_prompt)
-    lang_tok = tokenizer.tokenizer.token_to_id(model.model.detect_language(chunk_enc)[0][0][0])
-    prompt[prompt.index(tokenizer.language)] = lang_tok
+    raw = model.model.detect_language(chunk_enc)[0]
+    langs = getattr(_restrict, "langs", None)
+    if langs and raw:
+        # CT2 returns [("<|en|>", prob), ...]; respect the active GS_STT_LANGUAGES restriction.
+        probs = [(tok.removeprefix("<|").removesuffix("|>"), float(p)) for tok, p in raw]
+        chosen_code, _, _ = pick_language((probs[0][0], probs[0][1], probs), langs)
+        lang_str = f"<|{chosen_code}|>"
+    else:
+        lang_str = raw[0][0]
+    lang_tok = tokenizer.tokenizer.token_to_id(lang_str)
+    prompt[_language_token_index(prompt, tokenizer)] = lang_tok
     return prompt
+
+
+def _needs_penalized(
+    cr: float,
+    hit_cap: bool,
+    non_empty: bool,
+    orig_non_empty: bool,
+    options,  # noqa: ANN001
+) -> bool:
+    high_cr = (
+        options.compression_ratio_threshold is not None and cr > options.compression_ratio_threshold
+    )
+    return high_cr or hit_cap or (orig_non_empty and not non_empty)
 
 
 def with_batched_fallback(orig: Callable) -> Callable:
@@ -293,16 +345,23 @@ def with_batched_fallback(orig: Callable) -> Callable:
     Clean chunks stay on the fast batched decode with zero extra GPU work. Any chunk that triggers
     compression-ratio, token-cap, or non-silence low-logprob thresholds is re-encoded and retried
     individually via `self.model.generate_with_fallback` at escalating temperatures, with a
-    last-resort penalized pass if it still loops or hits the token cap.
+    last-resort penalized pass if it still loops, hits the token cap, or returns blank output for
+    non-empty speech. Recoverable retry exceptions are isolated per chunk so an already-succeeded
+    batch is never aborted.
     """
 
     @functools.wraps(orig)
-    def generate_segment_batched(self, features, tokenizer, options):  # noqa: ANN001, ANN202
+    def generate_segment_batched(self, features, tokenizer, options):  # noqa: ANN001, ANN202, C901
         encoder_output, outputs = orig(self, features, tokenizer, options)
         if not outputs:
             return encoder_output, outputs
 
-        base_prompt = _base_prompt(self.model, tokenizer, options)
+        try:
+            base_prompt = _base_prompt(self.model, tokenizer, options)
+        except Exception as exc:  # noqa: BLE001 - never discard a succeeded batch
+            logger.warning("whisper fallback: prompt build failed (%s)", type(exc).__name__)
+            return encoder_output, outputs
+
         max_length = (
             len(base_prompt) + options.max_new_tokens
             if options.max_new_tokens is not None
@@ -313,55 +372,120 @@ def with_batched_fallback(orig: Callable) -> Callable:
             orig_tokens = list(item["tokens"])
             orig_lp = float(item["avg_logprob"])
             orig_nsp = float(item["no_speech_prob"])
-            orig_cr = compression_ratio(tokenizer.decode(orig_tokens).strip())
+            orig_text = tokenizer.decode(orig_tokens).strip()
+            orig_non_empty = bool(orig_text)
+            orig_cr = compression_ratio(orig_text)
             orig_cap = _hit_cap(len(base_prompt), len(orig_tokens), max_length)
             reasons = _fallback_reasons(orig_cr, orig_lp, orig_nsp, orig_cap, options)
             if not reasons:
                 continue
 
-            chunk_enc = self.model.encode(features[idx])
-            chunk_prompt = _chunk_prompt(self.model, tokenizer, options, base_prompt, chunk_enc)
-
-            candidates: list[tuple[str, list[int], float, float, float, bool]] = [
-                ("original", orig_tokens, orig_lp, orig_nsp, orig_cr, orig_cap)
+            # Candidate tuple: (source, tokens, avg_logprob, no_speech_prob, cr, hit_cap, non_empty)
+            candidates: list[tuple[str, list[int], float, float, float, bool, bool]] = [
+                ("original", orig_tokens, orig_lp, orig_nsp, orig_cr, orig_cap, orig_non_empty)
             ]
 
-            t0 = options.temperatures[0] if options.temperatures else 0.0
-            fallback_temps = [t for t in FALLBACK_TEMPERATURES if t > t0] or [
-                max(t0, FALLBACK_TEMPERATURES[-1])
-            ]
-            temp_opts = dataclasses.replace(options, temperatures=fallback_temps)
-            res1, lp1, _t1, cr1 = self.model.generate_with_fallback(
-                chunk_enc, chunk_prompt, tokenizer, temp_opts
-            )
-            toks1 = list(res1.sequences_ids[0])
-            cap1 = _hit_cap(len(chunk_prompt), len(toks1), max_length)
-            candidates.append(
-                ("temp", toks1, float(lp1), float(res1.no_speech_prob), float(cr1), cap1)
-            )
+            chunk_enc = None
+            try:
+                chunk_enc = self.model.encode(features[idx])
+                chunk_prompt = _chunk_prompt(self.model, tokenizer, options, base_prompt, chunk_enc)
+            except Exception as exc:  # noqa: BLE001 - isolate chunk error, keep original decode
+                logger.warning(
+                    "whisper fallback: chunk %d/%d encode/prompt failed (%s)",
+                    idx + 1,
+                    len(outputs),
+                    type(exc).__name__,
+                )
+                chunk_enc = None
+                continue
 
-            still_looping = (
-                options.compression_ratio_threshold is not None
-                and cr1 > options.compression_ratio_threshold
-            ) or cap1
-            if still_looping:
-                pen_opts = dataclasses.replace(
-                    options,
-                    temperatures=list(PENALIZED_TEMPERATURES),
-                    repetition_penalty=max(options.repetition_penalty, FALLBACK_REPETITION_PENALTY),
-                    no_repeat_ngram_size=options.no_repeat_ngram_size or FALLBACK_NO_REPEAT_NGRAM,
-                )
-                res2, lp2, _t2, cr2 = self.model.generate_with_fallback(
-                    chunk_enc, chunk_prompt, tokenizer, pen_opts
-                )
-                toks2 = list(res2.sequences_ids[0])
-                cap2 = _hit_cap(len(chunk_prompt), len(toks2), max_length)
-                candidates.append(
-                    ("penalized", toks2, float(lp2), float(res2.no_speech_prob), float(cr2), cap2)
-                )
+            try:
+                t0 = options.temperatures[0] if options.temperatures else 0.0
+                # If caller already passed temperature >= 1.0, re-sampling at that temperature is
+                # still stochastic and can break a low-logprob or repetition trap.
+                fallback_temps = [t for t in FALLBACK_TEMPERATURES if t > t0] or [
+                    max(t0, FALLBACK_TEMPERATURES[-1])
+                ]
+                run_penalized = False
+                try:
+                    temp_opts = dataclasses.replace(options, temperatures=fallback_temps)
+                    res1, lp1, _t1, cr1 = self.model.generate_with_fallback(
+                        chunk_enc, chunk_prompt, tokenizer, temp_opts
+                    )
+                    toks1 = list(res1.sequences_ids[0])
+                    non_empty1 = bool(tokenizer.decode(toks1).strip())
+                    cap1 = _hit_cap(len(chunk_prompt), len(toks1), max_length)
+                    candidates.append(
+                        (
+                            "temp",
+                            toks1,
+                            float(lp1),
+                            float(res1.no_speech_prob),
+                            float(cr1),
+                            cap1,
+                            non_empty1,
+                        )
+                    )
+                    run_penalized = _needs_penalized(
+                        float(cr1), cap1, non_empty1, orig_non_empty, options
+                    )
+                except Exception as exc:  # noqa: BLE001 - isolate stage failure, try penalized
+                    logger.warning(
+                        "whisper fallback: chunk %d/%d temp retry failed (%s)",
+                        idx + 1,
+                        len(outputs),
+                        type(exc).__name__,
+                    )
+                    run_penalized = _needs_penalized(
+                        orig_cr, orig_cap, orig_non_empty, orig_non_empty, options
+                    )
 
-            best_src, best_toks, best_lp, best_nsp, best_cr, _best_cap = max(
-                candidates, key=lambda c: _candidate_rank(c[4], c[2], c[5], options)
+                if run_penalized:
+                    try:
+                        ngram = (
+                            min(options.no_repeat_ngram_size, FALLBACK_NO_REPEAT_NGRAM)
+                            if options.no_repeat_ngram_size > 0
+                            else FALLBACK_NO_REPEAT_NGRAM
+                        )
+                        pen_opts = dataclasses.replace(
+                            options,
+                            temperatures=list(PENALIZED_TEMPERATURES),
+                            repetition_penalty=max(
+                                options.repetition_penalty, FALLBACK_REPETITION_PENALTY
+                            ),
+                            no_repeat_ngram_size=ngram,
+                        )
+                        res2, lp2, _t2, cr2 = self.model.generate_with_fallback(
+                            chunk_enc, chunk_prompt, tokenizer, pen_opts
+                        )
+                        toks2 = list(res2.sequences_ids[0])
+                        non_empty2 = bool(tokenizer.decode(toks2).strip())
+                        cap2 = _hit_cap(len(chunk_prompt), len(toks2), max_length)
+                        candidates.append(
+                            (
+                                "penalized",
+                                toks2,
+                                float(lp2),
+                                float(res2.no_speech_prob),
+                                float(cr2),
+                                cap2,
+                                non_empty2,
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001 - keep best prior candidate
+                        logger.warning(
+                            "whisper fallback: chunk %d/%d penalized retry failed (%s)",
+                            idx + 1,
+                            len(outputs),
+                            type(exc).__name__,
+                        )
+            finally:
+                # Drop single-chunk encoder output before the next chunk so retries do not stack.
+                chunk_enc = None
+
+            best_src, best_toks, best_lp, best_nsp, best_cr, _best_cap, _best_ne = max(
+                candidates,
+                key=lambda c: _candidate_rank(c[4], c[2], c[5], c[6], orig_non_empty, options),
             )
             outputs[idx] = {
                 "avg_logprob": best_lp,

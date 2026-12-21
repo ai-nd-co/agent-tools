@@ -226,7 +226,10 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(r2.headers["x-gs-punctuated"], "applied")
 
         # In correction mode too, >600 words skips both LLM and sound stripping.
-        long_um = "um " + " ".join(f"word{i}" for i in range(600))
+        # Use plain alphabetic words without digits or META_STEMS so sound stripping would fire
+        # if the skip guard failed (proved by the short control right below).
+        plain = " ".join(["alpha", "beta", "gamma", "delta", "epsilon"] * 120)  # 600 words
+        long_um = "um " + plain  # 601 words
         fake_c = Fake("ignored")
         r3 = call_correct(
             punct.Punctuate(whisper_app({"text": long_um, "language": "en"}), fake, correct=fake_c)
@@ -234,6 +237,17 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(r3.headers["x-gs-punctuated"], "skipped")
         self.assertEqual(r3.json()["text"], long_um)
         self.assertEqual(fake_c.calls, [])
+
+        # Control: the exact same vocabulary within 600 words DOES strip "um".
+        short_plain = " ".join(["alpha", "beta", "gamma", "delta", "epsilon"] * 4)  # 20 words
+        short_um = "um " + short_plain
+        r4 = call_correct(
+            punct.Punctuate(
+                whisper_app({"text": short_um, "language": "en"}), fake, correct=Fake(short_um)
+            )
+        )
+        self.assertEqual(r4.headers["x-gs-punctuated"], "unchanged")
+        self.assertEqual(r4.json()["text"], short_plain)
 
 
 def raw_call(app, receive_script, timeout: float = 5.0):  # noqa: ANN001, ANN201

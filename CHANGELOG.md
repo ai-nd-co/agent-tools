@@ -1,3 +1,9 @@
+## [0.9.2](https://github.com/ai-nd-co/agent-tools/compare/py-v0.9.1...py-v0.9.2) (2026-12-21)
+
+### Bug Fixes
+
+* **speech-stt:** per-chunk Whisper fallback and 600-word punctuation cap ([#31](https://github.com/ai-nd-co/agent-tools/issues/31)) ([20178b7](https://github.com/ai-nd-co/agent-tools/commit/20178b7a1cf8e35b458d8b257e8afd918ed721db))
+
 ## [0.9.1](https://github.com/ai-nd-co/agent-tools/compare/py-v0.9.0...py-v0.9.1) (2026-12-17)
 
 ### Bug Fixes

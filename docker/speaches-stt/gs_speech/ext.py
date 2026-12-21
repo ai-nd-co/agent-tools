@@ -221,6 +221,48 @@ def _hit_cap(prompt_len: int, token_count: int, max_length: int) -> bool:
     return token_count >= budget - FALLBACK_TOKEN_CAP_MARGIN
 
 
+def _has_speech(text: str) -> bool:
+    """True when decoded text contains at least one letter or digit (not blank or punctuation)."""
+    return any(ch.isalnum() for ch in text)
+
+
+def _is_silence(avg_logprob: float, no_speech_prob: float, options) -> bool:  # noqa: ANN001
+    return (
+        options.no_speech_threshold is not None
+        and no_speech_prob > options.no_speech_threshold
+        and options.log_prob_threshold is not None
+        and avg_logprob < options.log_prob_threshold
+    )
+
+
+def _is_usable_retry(
+    text: str,
+    avg_logprob: float,
+    no_speech_prob: float,
+    options,  # noqa: ANN001
+) -> bool:
+    return _has_speech(text) and not _is_silence(avg_logprob, no_speech_prob, options)
+
+
+_RESOURCE_ERROR_MARKERS = (
+    "out of memory",
+    "cuda",
+    "cublas",
+    "cudnn",
+    "device-side assert",
+    "illegal memory access",
+    "failed to allocate",
+)
+
+
+def _is_resource_error(exc: BaseException) -> bool:
+    """True for MemoryError or CUDA/GPU allocation/device errors (avoid further optional work)."""
+    if isinstance(exc, MemoryError):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _RESOURCE_ERROR_MARKERS)
+
+
 def _fallback_reasons(
     cr: float,
     avg_logprob: float,
@@ -235,12 +277,7 @@ def _fallback_reasons(
     if hit_cap:
         reasons.append("cap")
     low_lp = options.log_prob_threshold is not None and avg_logprob < options.log_prob_threshold
-    is_silence = (
-        options.no_speech_threshold is not None
-        and no_speech_prob > options.no_speech_threshold
-        and low_lp
-    )
-    if low_lp and not is_silence:
+    if low_lp and not _is_silence(avg_logprob, no_speech_prob, options):
         reasons.append("lp")
     return reasons
 
@@ -249,20 +286,21 @@ def _candidate_rank(
     cr: float,
     avg_logprob: float,
     hit_cap: bool,
-    non_empty: bool,
-    orig_non_empty: bool,
+    usable: bool,
+    orig_has_speech: bool,
     options,  # noqa: ANN001
 ) -> tuple[int, bool, float, float]:
-    """Higher is better; blank retries never erase non-empty speech.
+    """Higher is better; unusable (blank, punctuation-only, or silence-like) retries never erase
+    real speech.
 
     Tiers:
-      2: non-empty, cr ok, not truncated (best)
-      1: non-empty, cr ok, truncated — OR blank when the original was already blank
-      0: non-empty, repetitive (cr > threshold)
-     -1: blank retry when the original had speech (never replaces non-empty speech)
+      2: usable speech, cr ok, not truncated (best)
+      1: usable speech, cr ok, truncated — OR non-speech when original had no speech
+      0: usable speech, repetitive (cr > threshold)
+     -1: unusable retry when the original had speech (never replaces real speech)
     """
-    if not non_empty:
-        if orig_non_empty:
+    if not usable:
+        if orig_has_speech:
             return (-1, False, avg_logprob, -cr)
         return (1, True, avg_logprob, -cr)
     cr_ok = (
@@ -329,14 +367,14 @@ def _chunk_prompt(model, tokenizer, options, base_prompt: list[int], chunk_enc) 
 def _needs_penalized(
     cr: float,
     hit_cap: bool,
-    non_empty: bool,
-    orig_non_empty: bool,
+    usable: bool,
+    orig_has_speech: bool,
     options,  # noqa: ANN001
 ) -> bool:
     high_cr = (
         options.compression_ratio_threshold is not None and cr > options.compression_ratio_threshold
     )
-    return high_cr or hit_cap or (orig_non_empty and not non_empty)
+    return high_cr or hit_cap or (orig_has_speech and not usable)
 
 
 def with_batched_fallback(orig: Callable) -> Callable:
@@ -345,9 +383,10 @@ def with_batched_fallback(orig: Callable) -> Callable:
     Clean chunks stay on the fast batched decode with zero extra GPU work. Any chunk that triggers
     compression-ratio, token-cap, or non-silence low-logprob thresholds is re-encoded and retried
     individually via `self.model.generate_with_fallback` at escalating temperatures, with a
-    last-resort penalized pass if it still loops, hits the token cap, or returns blank output for
-    non-empty speech. Recoverable retry exceptions are isolated per chunk so an already-succeeded
-    batch is never aborted.
+    last-resort penalized pass if it still loops, hits the token cap, or returns unusable output
+    (blank, punctuation-only, or silence-like) for speech. Recoverable retry exceptions are
+    isolated per chunk; resource-exhaustion or GPU errors stop further optional retries immediately
+    while preserving the already-succeeded batch.
     """
 
     @functools.wraps(orig)
@@ -369,20 +408,29 @@ def with_batched_fallback(orig: Callable) -> Callable:
         )
 
         for idx, item in enumerate(outputs):
-            orig_tokens = list(item["tokens"])
-            orig_lp = float(item["avg_logprob"])
-            orig_nsp = float(item["no_speech_prob"])
-            orig_text = tokenizer.decode(orig_tokens).strip()
-            orig_non_empty = bool(orig_text)
-            orig_cr = compression_ratio(orig_text)
-            orig_cap = _hit_cap(len(base_prompt), len(orig_tokens), max_length)
-            reasons = _fallback_reasons(orig_cr, orig_lp, orig_nsp, orig_cap, options)
+            try:
+                orig_tokens = list(item["tokens"])
+                orig_lp = float(item["avg_logprob"])
+                orig_nsp = float(item["no_speech_prob"])
+                orig_text = tokenizer.decode(orig_tokens).strip()
+                orig_has_speech = _has_speech(orig_text)
+                orig_cr = compression_ratio(orig_text)
+                orig_cap = _hit_cap(len(base_prompt), len(orig_tokens), max_length)
+                reasons = _fallback_reasons(orig_cr, orig_lp, orig_nsp, orig_cap, options)
+            except Exception as exc:  # noqa: BLE001 - never discard a succeeded batch
+                logger.warning(
+                    "whisper fallback: chunk %d/%d analysis failed (%s)",
+                    idx + 1,
+                    len(outputs),
+                    type(exc).__name__,
+                )
+                continue
             if not reasons:
                 continue
 
-            # Candidate tuple: (source, tokens, avg_logprob, no_speech_prob, cr, hit_cap, non_empty)
+            # Candidate: (source, tokens, avg_logprob, no_speech_prob, cr, hit_cap, usable)
             candidates: list[tuple[str, list[int], float, float, float, bool, bool]] = [
-                ("original", orig_tokens, orig_lp, orig_nsp, orig_cr, orig_cap, orig_non_empty)
+                ("original", orig_tokens, orig_lp, orig_nsp, orig_cr, orig_cap, orig_has_speech)
             ]
 
             chunk_enc = None
@@ -390,15 +438,25 @@ def with_batched_fallback(orig: Callable) -> Callable:
                 chunk_enc = self.model.encode(features[idx])
                 chunk_prompt = _chunk_prompt(self.model, tokenizer, options, base_prompt, chunk_enc)
             except Exception as exc:  # noqa: BLE001 - isolate chunk error, keep original decode
+                chunk_enc = None
+                if _is_resource_error(exc):
+                    logger.warning(
+                        "whisper fallback: chunk %d/%d encode/prompt hit resource error (%s); "
+                        "stopping optional retries for batch",
+                        idx + 1,
+                        len(outputs),
+                        type(exc).__name__,
+                    )
+                    break
                 logger.warning(
                     "whisper fallback: chunk %d/%d encode/prompt failed (%s)",
                     idx + 1,
                     len(outputs),
                     type(exc).__name__,
                 )
-                chunk_enc = None
                 continue
 
+            abort_batch = False
             try:
                 t0 = options.temperatures[0] if options.temperatures else 0.0
                 # If caller already passed temperature >= 1.0, re-sampling at that temperature is
@@ -413,34 +471,38 @@ def with_batched_fallback(orig: Callable) -> Callable:
                         chunk_enc, chunk_prompt, tokenizer, temp_opts
                     )
                     toks1 = list(res1.sequences_ids[0])
-                    non_empty1 = bool(tokenizer.decode(toks1).strip())
+                    text1 = tokenizer.decode(toks1).strip()
+                    nsp1 = float(res1.no_speech_prob)
+                    usable1 = _is_usable_retry(text1, float(lp1), nsp1, options)
                     cap1 = _hit_cap(len(chunk_prompt), len(toks1), max_length)
                     candidates.append(
-                        (
-                            "temp",
-                            toks1,
-                            float(lp1),
-                            float(res1.no_speech_prob),
-                            float(cr1),
-                            cap1,
-                            non_empty1,
+                        ("temp", toks1, float(lp1), nsp1, float(cr1), cap1, usable1)
+                    )
+                    run_penalized = _needs_penalized(
+                        float(cr1), cap1, usable1, orig_has_speech, options
+                    )
+                except Exception as exc:  # noqa: BLE001 - isolate stage failure
+                    if _is_resource_error(exc):
+                        logger.warning(
+                            "whisper fallback: chunk %d/%d temp retry hit resource error (%s); "
+                            "stopping optional retries for batch",
+                            idx + 1,
+                            len(outputs),
+                            type(exc).__name__,
                         )
-                    )
-                    run_penalized = _needs_penalized(
-                        float(cr1), cap1, non_empty1, orig_non_empty, options
-                    )
-                except Exception as exc:  # noqa: BLE001 - isolate stage failure, try penalized
-                    logger.warning(
-                        "whisper fallback: chunk %d/%d temp retry failed (%s)",
-                        idx + 1,
-                        len(outputs),
-                        type(exc).__name__,
-                    )
-                    run_penalized = _needs_penalized(
-                        orig_cr, orig_cap, orig_non_empty, orig_non_empty, options
-                    )
+                        abort_batch = True
+                    else:
+                        logger.warning(
+                            "whisper fallback: chunk %d/%d temp retry failed (%s)",
+                            idx + 1,
+                            len(outputs),
+                            type(exc).__name__,
+                        )
+                        run_penalized = _needs_penalized(
+                            orig_cr, orig_cap, orig_has_speech, orig_has_speech, options
+                        )
 
-                if run_penalized:
+                if run_penalized and not abort_batch:
                     try:
                         ngram = (
                             min(options.no_repeat_ngram_size, FALLBACK_NO_REPEAT_NGRAM)
@@ -459,33 +521,37 @@ def with_batched_fallback(orig: Callable) -> Callable:
                             chunk_enc, chunk_prompt, tokenizer, pen_opts
                         )
                         toks2 = list(res2.sequences_ids[0])
-                        non_empty2 = bool(tokenizer.decode(toks2).strip())
+                        text2 = tokenizer.decode(toks2).strip()
+                        nsp2 = float(res2.no_speech_prob)
+                        usable2 = _is_usable_retry(text2, float(lp2), nsp2, options)
                         cap2 = _hit_cap(len(chunk_prompt), len(toks2), max_length)
                         candidates.append(
-                            (
-                                "penalized",
-                                toks2,
-                                float(lp2),
-                                float(res2.no_speech_prob),
-                                float(cr2),
-                                cap2,
-                                non_empty2,
-                            )
+                            ("penalized", toks2, float(lp2), nsp2, float(cr2), cap2, usable2)
                         )
                     except Exception as exc:  # noqa: BLE001 - keep best prior candidate
-                        logger.warning(
-                            "whisper fallback: chunk %d/%d penalized retry failed (%s)",
-                            idx + 1,
-                            len(outputs),
-                            type(exc).__name__,
-                        )
+                        if _is_resource_error(exc):
+                            logger.warning(
+                                "whisper fallback: chunk %d/%d penalized retry hit resource "
+                                "error (%s); stopping optional retries for batch",
+                                idx + 1,
+                                len(outputs),
+                                type(exc).__name__,
+                            )
+                            abort_batch = True
+                        else:
+                            logger.warning(
+                                "whisper fallback: chunk %d/%d penalized retry failed (%s)",
+                                idx + 1,
+                                len(outputs),
+                                type(exc).__name__,
+                            )
             finally:
                 # Drop single-chunk encoder output before the next chunk so retries do not stack.
                 chunk_enc = None
 
-            best_src, best_toks, best_lp, best_nsp, best_cr, _best_cap, _best_ne = max(
+            best_src, best_toks, best_lp, best_nsp, best_cr, _best_cap, _best_u = max(
                 candidates,
-                key=lambda c: _candidate_rank(c[4], c[2], c[5], c[6], orig_non_empty, options),
+                key=lambda c: _candidate_rank(c[4], c[2], c[5], c[6], orig_has_speech, options),
             )
             outputs[idx] = {
                 "avg_logprob": best_lp,
@@ -506,6 +572,8 @@ def with_batched_fallback(orig: Callable) -> Callable:
                 len(orig_tokens),
                 len(best_toks),
             )
+            if abort_batch:
+                break
 
         return encoder_output, outputs
 

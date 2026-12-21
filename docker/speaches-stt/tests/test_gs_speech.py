@@ -422,9 +422,34 @@ class BatchedFallbackTest(unittest.TestCase):
         self.assertEqual(len(calls2), 2)
         self.assertEqual(out2[0]["tokens"], orig_toks)
 
+        # Case 3 (Codex r2 P1): punctuation-only ("...") and silence-like (low lp + high nsp)
+        # retries must trigger penalized recovery and never erase original speech.
+        vocab[500] = "..."
+        vocab[501] = "quiet ghost"
+        pipe3, calls3, _ = self._pipeline(
+            [
+                ([500], -1.50, 0.85, ext.compression_ratio("...")),
+                ([501], -1.50, 0.85, ext.compression_ratio("quiet ghost")),
+            ]
+        )
+        _, out3 = wrapped(pipe3, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls3), 2)
+        self.assertEqual(out3[0]["tokens"], orig_toks)
+
+        # Case 4: punctuation-only temp retry followed by penalized speech -> penalized wins.
+        pipe4, calls4, _ = self._pipeline(
+            [
+                ([500], -0.10, 0.01, ext.compression_ratio("...")),
+                ([999], -0.30, 0.02, ext.compression_ratio(vocab[999])),
+            ]
+        )
+        _, out4 = wrapped(pipe4, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls4), 2)
+        self.assertEqual(out4[0]["tokens"], [999])
+
     def test_retry_exceptions_are_isolated_per_chunk(self) -> None:
         # Codex P2 regression: failure in encode/temp/penalized must not abort clean chunks.
-        vocab = {1: "Clean first chunk.", 2: "пред", 3: "Recovered after temp error."}
+        vocab = {1: "Clean first chunk.", 2: "пред", 3: "Recovered after temp error.", 4: "пред!"}
         features = np.zeros((2, 80, 10), dtype=np.float32)
         orig_out = [
             {"avg_logprob": -0.15, "no_speech_prob": 0.01, "tokens": [1]},
@@ -452,16 +477,55 @@ class BatchedFallbackTest(unittest.TestCase):
         self.assertEqual(out_t[0], orig_out[0])
         self.assertEqual(out_t[1]["tokens"], [3])
 
-        # Penalized failure keeps the prior temp/original best candidate.
-        pipe_p, _, _ = self._pipeline(
+        # Penalized failure keeps the better prior candidate (distinguishable tokens + metadata).
+        temp_toks = [4] * 10  # lower CR than [2]*109, still >2.4 so penalized runs
+        pipe_p, calls_p, _ = self._pipeline(
             [
-                ([2] * 109, -0.20, 0.01, ext.compression_ratio("пред" * 109)),
+                (temp_toks, -0.22, 0.03, 3.0),
                 RuntimeError("pen boom"),
             ]
         )
         _, out_p = wrapped(pipe_p, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls_p), 2)
         self.assertEqual(out_p[0], orig_out[0])
-        self.assertEqual(out_p[1]["tokens"], [2] * 109)
+        self.assertEqual(out_p[1]["tokens"], temp_toks)
+        self.assertAlmostEqual(out_p[1]["avg_logprob"], -0.22)
+        self.assertAlmostEqual(out_p[1]["no_speech_prob"], 0.03)
+
+    def test_resource_error_stops_penalized_and_remaining_batch_retries(self) -> None:
+        # Codex r2 P2 regression: OOM/CUDA errors must not trigger penalized or further GPU work.
+        vocab = {2: "пред"}
+        features = np.zeros((2, 80, 10), dtype=np.float32)
+        orig_out = [
+            {"avg_logprob": -0.10, "no_speech_prob": 0.01, "tokens": [2] * 109},
+            {"avg_logprob": -0.10, "no_speech_prob": 0.01, "tokens": [2] * 109},
+        ]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+
+        for err in (MemoryError(), RuntimeError("CUDA failed with error out of memory")):
+            pipe, calls, encoded = self._pipeline([err])
+            with self.assertLogs("gs_speech", level="WARNING") as logs:
+                _, out = wrapped(pipe, features, self._tokenizer(vocab), self._options())
+            self.assertEqual(len(calls), 1)  # no penalized retry, and chunk 2 not attempted
+            self.assertEqual(len(encoded), 1)
+            self.assertEqual(out, orig_out)
+            self.assertIn("stopping optional retries for batch", "\n".join(logs.output))
+            self.assertNotIn("out of memory", "\n".join(logs.output))  # exception text not logged
+
+        # String initial_prompt also works cleanly during fallback.
+        vocab2 = {2: "пред", 3: "clean"}
+        pipe_str, calls_str, _ = self._pipeline([([3], -0.2, 0.01, 1.1)])
+        wrapped2 = ext.with_batched_fallback(
+            lambda self, f, t, o: ("batch_enc", [dict(orig_out[0])])
+        )
+        _, out_str = wrapped2(
+            pipe_str,
+            features[:1],
+            self._tokenizer(vocab2),
+            self._options(initial_prompt="DOT ELD"),
+        )
+        self.assertEqual(calls_str[0]["prompt"][:2], [100, 101])
+        self.assertEqual(out_str[0]["tokens"], [3])
 
     def test_cap_boundaries_and_custom_ngram_and_disabled_thresholds(self) -> None:
         # Exact 4-token cap margin for budgets > 4, full budget when <= 4.

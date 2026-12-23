@@ -155,7 +155,7 @@ echo "Turn this note into natural spoken narration." | agent-tools ttsify --outp
 
 `tts` and `ttsify` synthesize on the office speech cluster when its key is present, and locally
 otherwise. The key is the one claude-tools already keeps in `~/.config/claude-tools/secrets.json`
-(`speech.apiKey`, with `speech.baseUrl` defaulting to `https://speech.k8s.tele-agent.site/v1`), or
+(`speech.apiKey`, with `speech.baseUrl` defaulting to `https://speech.k8s.ai-nd.co/v1`), or
 `SPEECH_API_KEY` / `SPEECH_BASE_URL` in the environment. Nothing else is needed: a machine with the
 key never loads a local model it does not use.
 
@@ -289,8 +289,10 @@ acknowledgement or expiry.
 ### Disposable ZCode Desktop bridge
 
 The ZCode bridge controls the already-running, already-paired ZCode Desktop harness through its official
-Web Remote Control relay. It pins the installed ZCode CLI to `0.16.5`, loads the Desktop relay pair only in
-memory, and creates a separate protected bearer and stable AgentTools bridge identity.
+Web Remote Control relay. It pins the installed ZCode CLI to a verified version (`0.16.5` for Desktop 3.x,
+`0.18.0` for Desktop 4.x). It loads the Desktop relay pairing (3.x) or reuses Desktop's own Z.ai login for the
+token relay (4.x) only in memory, and creates a separate protected bearer and stable AgentTools bridge
+identity. See `docs/zcode-owner-login.md`.
 
 Prepare one exact Tailscale endpoint and existing workspace, then supervise the disposable process:
 
@@ -769,6 +771,28 @@ To reproduce locally:
 ```bash
 python scripts/benchmark_tts_cpu.py
 ```
+
+## Desktop integration tests
+
+Five UI Automation tests in `tests/test_computer_action_integration.py` drive real windows. They are
+marked `desktop` and deselected by default (pyproject `addopts`), so neither CI nor a plain
+`pytest` runs them. On hosted Windows runners four of them time out inside the 4-second UI
+Automation safety deadline and the Notepad scroll test finds no scrollable area. Run them by hand
+on the owner's Windows PC, in an unlocked interactive session, from the repository root:
+
+```powershell
+python -m pip install -e ".[computer]" pytest
+python -m pytest -m desktop
+```
+
+To run one of them by node ID, keep `-m desktop`: without it the default deselection collects nothing.
+
+Two other real-desktop tests run in the normal suite but adapt to missing capabilities. The OCR
+test checks its Russian line only when the Russian Windows language pack is installed (English
+is always checked). The capture-profile test skips on a display that cannot hold a 1400x900
+window. A full check on the owner's PC is `python -m pytest` followed by `python -m pytest -m desktop`,
+both from an elevated (High-integrity) interactive session: the ZCode producer tests in
+`tests/test_zcode_startup.py` require one, as the producer helper itself does.
 
 ## Troubleshooting
 

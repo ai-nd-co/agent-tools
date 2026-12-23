@@ -58,6 +58,9 @@ def supervise(
     failures = 0
     ready_since: float | None = None
     generation: tuple[int, int, str] | None = None
+    # Whether the current generation has reported ready. Only attachment is held to the 60-second
+    # bound; a proved generation that lost the relay owns its own bounded reconnect backoff.
+    proved = False
     next_producer_check = clock() + 10
     attach_deadline = clock() + 60
     while True:
@@ -99,6 +102,7 @@ def supervise(
             host.producer(start=False)
             host.retire()
             generation = None
+            proved = False
             ready_since = None
             attach_deadline = clock() + 60
             continue
@@ -110,6 +114,7 @@ def supervise(
             raise StartupError("bridge_generation_changed")
         generation = observation.generation
         if observation.code == "ready":
+            proved = True
             attach_deadline = clock() + 60
             if ready_since is None:
                 ready_since = clock()
@@ -117,7 +122,7 @@ def supervise(
                 failures = 0
         else:
             ready_since = None
-            if clock() >= attach_deadline:
+            if not (proved and observation.code == "reconnecting") and clock() >= attach_deadline:
                 raise StartupError("bridge_readiness_timeout")
         if clock() >= next_producer_check:
             host.producer(start=False)
@@ -216,8 +221,8 @@ class WindowsBridgeHost:
             [str(_windows_system_directory() / "WindowsPowerShell/v1.0/powershell.exe"),
              "-NoProfile", "-NonInteractive", "-File", str(helper),
              "-Operation", "Start" if start else "Probe", "-Executable", str(self.executable),
-             "-Sha256", self.sha256, "-OwnerSid", self.owner_sid],
-            capture_output=True, timeout=75, creationflags=subprocess.CREATE_NO_WINDOW,
+             "-Sha256", self.sha256, "-OwnerSid", self.owner_sid, *self._topology()],
+            capture_output=True, timeout=75, creationflags=subprocess.CREATE_NO_WINDOW,  # type: ignore[attr-defined,unused-ignore]
         )
         try:
             code = json.loads(result.stdout).get("code")
@@ -228,6 +233,13 @@ class WindowsBridgeHost:
             if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,80}", code):
                 safe = code
             raise StartupError(safe)
+
+    def _topology(self) -> list[str]:
+        # The enrolled ZCode version decides which Desktop process chain proves the producer.
+        config = self.bridge.load_bridge_config(self.root)
+        if config.zcode_version in self.bridge.RELAY_V2_ZCODE_VERSIONS:
+            return ["-Topology", "V2", "-ZCodeCli", str(config.zcode_cli)]
+        return ["-Topology", "V1"]
 
     def observe(self) -> Observation:
         config = self.bridge.load_bridge_config(self.root)

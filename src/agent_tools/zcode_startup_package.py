@@ -200,7 +200,7 @@ def prepare_task_receipt(
     ]
     result = subprocess.run(
         [str(command), *arguments, "-Operation", "Probe"],
-        capture_output=True, timeout=180, creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True, timeout=180, creationflags=subprocess.CREATE_NO_WINDOW,  # type: ignore[attr-defined,unused-ignore]
     )
     if result.returncode or json.loads(result.stdout).get("code") != "package_ready":
         _fail()

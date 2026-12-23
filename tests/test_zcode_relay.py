@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import struct
 import sys
 import threading
@@ -307,11 +308,80 @@ def test_pairing_store_rejects_unverifiable_permissions(
     monkeypatch.setattr(
         relay,
         "_verify_pairing_permissions",
-        lambda _path, _metadata: (_ for _ in ()).throw(OSError("unsafe")),
+        lambda _path, _metadata, **_kwargs: (_ for _ in ()).throw(OSError("unsafe")),
     )
 
     with pytest.raises(ZCodeRelayError, match="relay_pair_store_invalid"):
         relay._stable_json_file(path, 100)
+
+
+def _write_pair_store(
+    home: Path, settings: dict[str, object], credentials: dict[str, object]
+) -> None:
+    root = home / ".zcode" / "v2"
+    root.mkdir(parents=True)
+    for name, value in (
+        ("setting.json", settings),
+        ("credentials.json", credentials),
+        ("telemetry-state.json", {"deviceMid": "mid-fixture"}),
+    ):
+        path = root / name
+        path.write_text(json.dumps(value), encoding="utf-8")
+        path.chmod(0o600)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+def test_persisted_relay_identity_loads_v1_pairing(tmp_path: Path) -> None:
+    _write_pair_store(
+        tmp_path,
+        {"webRemoteControlExternalRelayDevice": {"deviceSid": "sid-fixture"}},
+        {"web-remote-control:external-relay:pass_hash": "pass-fixture"},
+    )
+
+    identity = relay.load_persisted_relay_identity(tmp_path)
+    assert (identity.device_sid, identity.device_mid, identity.pass_hash) == (
+        "sid-fixture", "mid-fixture", "pass-fixture"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+@pytest.mark.parametrize(
+    "record", [{}, {"deviceSid": ""}, {"deviceSid": 7}, {"userId": "user-fixture"}]
+)
+def test_persisted_relay_identity_requires_a_real_v2_record_to_name_migration(
+    tmp_path: Path, record: dict[str, object]
+) -> None:
+    _write_pair_store(tmp_path, {"webRemoteControlRelayV2Device": record}, {})
+
+    with pytest.raises(ZCodeRelayError, match="relay_pair_incomplete"):
+        relay.load_persisted_relay_identity(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+def test_persisted_relay_identity_names_the_relay_v2_migration(tmp_path: Path) -> None:
+    # ZCode Desktop 4.x: V1 pairing and pass_hash deleted, V2 device record present.
+    _write_pair_store(
+        tmp_path,
+        {
+            "webRemoteControlRelayV2Device": {
+                "deviceSid": "sid-fixture",
+                "endpointOrigin": "https://example.invalid",
+                "userId": "user-fixture",
+            }
+        },
+        {},
+    )
+
+    with pytest.raises(ZCodeRelayError, match="relay_pair_migrated"):
+        relay.load_persisted_relay_identity(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pairing-store permissions")
+def test_persisted_relay_identity_without_any_pairing_is_incomplete(tmp_path: Path) -> None:
+    _write_pair_store(tmp_path, {}, {})
+
+    with pytest.raises(ZCodeRelayError, match="relay_pair_incomplete"):
+        relay.load_persisted_relay_identity(tmp_path)
 
 
 def test_websocket_client_rejects_subprotocol_mismatch(
@@ -469,6 +539,23 @@ def test_channel_timeout_retires_ambiguous_mutation_before_returning_unknown() -
             RelayFrameIdentity("bridge", 2, "recovery"),
             lambda _payload: None,
         )
+
+
+def test_channel_read_timeout_keeps_the_generation_and_ignores_a_late_reply() -> None:
+    protocol = AcknowledgedRelayProtocol(
+        RelayFrameIdentity("bridge", 1, "recovery"), lambda _payload: None
+    )
+    client = ChannelRpcClient(protocol)
+    request_id = client._next_id
+
+    with pytest.raises(ZCodeRelayError, match="channel_read_timeout"):
+        client.call("zcode-task", "listTasks", {}, 0.01, read_only=True)
+
+    assert request_id not in client._pending
+    assert protocol.degraded_code is None
+    assert client._abort_error is None
+    client._accept(encode_message([201, request_id], []))
+    assert client._abort_error is None and client._pending == {}
 
 
 def test_channel_abort_retires_inflight_mutation_and_reports_unknown() -> None:

@@ -26,7 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, TypeGuard, cast
 
 from agent_tools.tts_startup import (
     ProcessIdentity,
@@ -58,6 +58,7 @@ from agent_tools.zcode_relay import (
     RelayIdentity,
     RelayOpClient,
     RelayTerminal,
+    RelayTerminalV2,
     VSBuffer,
     WebSocketConnection,
     ZCodeRelayError,
@@ -67,7 +68,15 @@ from agent_tools.zcode_relay import (
 BRIDGE_SCHEMA = "ai-nd-co.agent-tools.zcode-bridge-config/v1"
 STATUS_SCHEMA = "ai-nd-co.agent-tools.zcode-bridge-status/v1"
 CLIENT_SCHEMA = "ai-nd-co.agent-tools.zcode-bridge/v1"
-EXPECTED_ZCODE_VERSION = "0.16.5"
+# ZCode CLI versions whose Desktop relay contract this bridge has been verified against, each by a
+# live bridge run. 0.16.5 (Desktop 3.x) uses the V1 external-relay terminal (pass_hash challenge);
+# Desktop 4.x replaced it with the token relay V2 (RelayTerminalV2). 0.18.4 (Desktop 4.2.1) has the
+# same relay V2 schemas as 0.18.0 but has not been run live yet. The version also reaches Vox in
+# bridge.ready, and Vox accepts only the versions it lists.
+SUPPORTED_ZCODE_VERSIONS = frozenset({"0.16.5", "0.18.0"})
+# ZCode Desktop 4.x (CLI 0.18.x) speaks relay V2: token login with Desktop's Z.ai session.
+RELAY_V2_ZCODE_VERSIONS = frozenset({"0.18.0"})
+_ZCODE_VERSION_RE = re.compile(r"^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$")
 EXPECTED_CONVERSATION_PROTOCOL = 3
 DEFAULT_RELAY_URL = "wss://zcode.z.ai/ws"
 MIN_PRIVATE_PORT = 49152
@@ -87,7 +96,17 @@ MAX_LOCAL_MESSAGE_BYTES = 4 * 1024 * 1024
 MAX_LOCAL_JSON_DEPTH = 64
 MAX_LOCAL_CACHE = 512
 LOCAL_SEND_TIMEOUT_SECONDS = 30.0
-MAX_RECONNECTS = 3
+# Startup retries transient relay failures inside the wrapper's 60-second readiness window;
+# each later reconnect attempt is bounded so a stop request is honoured between attempts.
+START_BUDGET_SECONDS = 50.0
+RECONNECT_TIMEOUT_SECONDS = 15.0
+_TRANSIENT_RELAY_CODES = frozenset({
+    "websocket_closed", "websocket_io_error", "websocket_upgrade_closed", "websocket_peer_closed",
+    "relay_closed", "relay_io_error", "relay_auth_timeout", "relay_operation_timeout",
+    "relay_heartbeat_timeout", "relay_generation_replaced", "relay_connect_timeout",
+    # Relay V2: Desktop's remote control is off, or the relay or token service is down.
+    "relay_desktop_offline", "relay_internal_error", "relay_token_io_error",
+})
 _NAME_RE = re.compile(r"^[A-Za-z0-9._/:-]{1,160}$")
 _ALLOWED_CALLS = frozenset(
     {
@@ -114,6 +133,7 @@ _ALLOWED_EVENTS = frozenset(
     }
 )
 _ALLOWED_V4_COMMANDS = frozenset({"cancelBackgroundWork", "sendText", "stop"})
+_DISCOVERY_TIMEOUT_SECONDS = 10.0
 _TASK_ID_OPERATIONS = frozenset(
     {
         ("zcode-task", "renameTask"),
@@ -217,6 +237,16 @@ def _native_turn_anchors(
     return result
 
 
+def _is_history_row_id(value: object) -> TypeGuard[int | float]:
+    # Exact types keep booleans out; an int beyond float range is malformed, not a crash.
+    if type(value) is not int and type(value) is not float:
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _native_turn_history(
     session_id: str, page: object, anchors: Mapping[str, str] | None = None,
 ) -> dict[str, object]:
@@ -235,24 +265,25 @@ def _native_turn_history(
     for row in page["rows"]:
         if not isinstance(row, Mapping):
             raise invalid()
-        row_id, turn_id = row.get("rowId"), row.get("turnId")
-        if type(row_id) not in (int, float) or not math.isfinite(row_id) or row_id in row_ids or \
+        row_id, turn_id, state = row.get("rowId"), row.get("turnId"), row.get("state")
+        if not _is_history_row_id(row_id) or row_id in row_ids or \
                 not isinstance(turn_id, str) or not _NAME_RE.fullmatch(turn_id):
             raise invalid()
         row_ids.add(row_id)
         if row.get("visibility") not in (None, "visible"):
             continue
         if row.get("kind") == "turnHeader":
-            if row.get("state") not in states or turn_id in headers:
+            if not isinstance(state, str) or state not in states or turn_id in headers:
                 raise invalid()
-            headers[turn_id] = row_id, states[row["state"]]
+            headers[turn_id] = row_id, states[state]
         elif row.get("kind") == "assistantText":
-            if not isinstance(row.get("text"), str) or row.get("state") not in {
+            text = row.get("text")
+            if not isinstance(text, str) or not isinstance(state, str) or state not in {
                 "streaming", "complete", "interrupted", "failed"
             }:
                 raise invalid()
             if turn_id not in answers or answers[turn_id][0] < row_id:
-                answers[turn_id] = row_id, row["text"], row["state"]
+                answers[turn_id] = row_id, text, state
     turns: list[dict[str, str]] = []
     complete = not page["hasMore"]
     total_bytes = 0
@@ -526,23 +557,36 @@ def _installed_zcode_version(zcode_cli: Path) -> str:
         raise BridgeError(
             "zcode_version_unavailable",
             "The installed ZCode version could not be verified.",
-            "Restore the official ZCode 0.16.5 installation, then retry.",
+            f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
         ) from exc
+    if result.returncode != 0 or result.stderr:
+        raise BridgeError(
+            "zcode_version_unavailable",
+            "The installed ZCode CLI did not report its version cleanly.",
+            f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
+        )
     try:
         version = result.stdout.decode("ascii", errors="strict").strip()
     except UnicodeError as exc:
         raise BridgeError(
             "zcode_version_invalid",
             "The installed ZCode version response is invalid.",
-            "Restore the official ZCode 0.16.5 installation, then retry.",
+            f"Restore an official ZCode installation ({_supported_zcode_text()}), then retry.",
         ) from exc
-    if result.returncode != 0 or result.stderr or version != EXPECTED_ZCODE_VERSION:
+    if version not in SUPPORTED_ZCODE_VERSIONS:
+        installed = version if _ZCODE_VERSION_RE.fullmatch(version) else "unrecognized"
         raise BridgeError(
             "zcode_version_mismatch",
-            "The installed ZCode version does not match the pinned bridge contract.",
-            f"Install ZCode {EXPECTED_ZCODE_VERSION}, then prepare the bridge again.",
+            f"The installed ZCode CLI {installed} is not a verified bridge version "
+            f"({_supported_zcode_text()}).",
+            "Install a verified ZCode version, or release AgentTools with that version verified, "
+            "then prepare the bridge again.",
         )
     return version
+
+
+def _supported_zcode_text() -> str:
+    return "verified: " + ", ".join(sorted(SUPPORTED_ZCODE_VERSIONS))
 
 
 def _check_port_available(address: str, port: int) -> None:
@@ -767,7 +811,10 @@ def load_bridge_config(root: Path) -> BridgeConfig:
             raise ValueError("schema")
         if type(payload.get("allowWorkspaceSelection", False)) is not bool:
             raise ValueError("workspace selection")
-        if payload["schema"] != BRIDGE_SCHEMA or payload["zcodeVersion"] != EXPECTED_ZCODE_VERSION:
+        if (
+            payload["schema"] != BRIDGE_SCHEMA
+            or payload["zcodeVersion"] not in SUPPORTED_ZCODE_VERSIONS
+        ):
             raise ValueError("schema")
         bind_address = str(payload["bindAddress"])
         port = payload["port"]
@@ -863,8 +910,9 @@ def _validate_config_inputs(config: BridgeConfig) -> None:
     if _sha256(config.zcode_cli, "zcode_identity_drift") != config.zcode_cli_sha256:
         raise BridgeError(
             "zcode_identity_drift",
-            "The pinned ZCode CLI identity changed.",
-            "Restore ZCode 0.16.5 and prepare a new bridge root.",
+            f"The pinned ZCode CLI {config.zcode_version} bytes changed: "
+            "ZCode was updated or modified.",
+            "Restore that exact ZCode build, or re-enroll the bridge on a verified version.",
         )
     if (
         _sha256(config.python_executable, "python_identity_drift")
@@ -1481,6 +1529,24 @@ def _pin_relay_workspace(
         )
 
 
+def _transient_relay_error(error: BaseException) -> bool:
+    if isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)):
+        return True
+    code = getattr(error, "code", None) if isinstance(error, ZCodeRelayError) else None
+    return isinstance(code, str) and (
+        code in _TRANSIENT_RELAY_CODES
+        or code.startswith(("websocket_upgrade_retryable_", "relay_token_retryable_"))
+    )
+
+
+def _session_conflict() -> BridgeError:
+    return BridgeError(
+        "relay_session_conflict",
+        "The official relay reported another terminal session.",
+        "Stop the bridge and retry only in an owner-approved quiet window.",
+    )
+
+
 class _BridgeRelayController:
     def __init__(self, config: BridgeConfig) -> None:
         self.config = config
@@ -1502,8 +1568,12 @@ class _BridgeRelayController:
         self._known_session_ids: set[str] = set()
         self._task_workspaces: dict[str, dict[str, object]] = {}
         self._reconnecting = False
-        self._rebind_committed = False
         self._candidate_terminal: RelayTerminal | None = None
+        # Relay V2: the account and Desktop device of the first connection; later connections
+        # must reach the same ones before any discovered state is reused.
+        self._relay_identity: tuple[str, ...] | None = None
+        # Publishes `reconnecting` before an attempt blocks the service loop.
+        self.on_reconnecting: Callable[[], None] | None = None
         self._next_reconnect_at = 0.0
 
     @property
@@ -1520,26 +1590,50 @@ class _BridgeRelayController:
             pass
 
     def fail_local_delivery(self) -> None:
-        with self._lock:
-            if self._fatal is None:
-                self._fatal = BridgeError(
-                    "local_delivery_failed",
-                    "An authorized local event could not be delivered safely.",
-                    "Reconnect only after this bridge generation stops.",
-                )
+        # Called from relay callbacks that hold the protocol and channel locks; taking the
+        # controller lock here would invert the order listen() uses. A single attribute write
+        # needs no lock, and the first fatal error is kept.
+        if self._fatal is None:
+            self._fatal = BridgeError(
+                "local_delivery_failed",
+                "An authorized local event could not be delivered safely.",
+                "Reconnect only after this bridge generation stops.",
+            )
 
     def start(self) -> None:
-        self.persisted_identity = load_persisted_relay_identity()
-        try:
-            self._connect(reconnect=False)
-        except Exception:
-            if self._candidate_terminal:
-                self._candidate_terminal.close()
-                self._candidate_terminal = None
-            raise
+        if self.config.zcode_version not in RELAY_V2_ZCODE_VERSIONS:
+            self.persisted_identity = load_persisted_relay_identity()
+        # Desktop may still be restoring its remote control at logon: retry transient failures
+        # inside the wrapper's 60-second readiness window. Anything else fails at once.
+        deadline = time.monotonic() + START_BUDGET_SECONDS
+        while True:
+            try:
+                self._connect(
+                    reconnect=False,
+                    timeout_seconds=min(30.0, max(0.0, deadline - time.monotonic())),
+                )
+                return
+            except Exception as error:
+                self._discard_candidate()
+                # Another attempt only if it can still get a useful slice of the budget.
+                if not _transient_relay_error(error) or deadline - time.monotonic() < 8.0:
+                    raise
+            time.sleep(3.0)
+
+    def _discard_candidate(self) -> None:
+        if self._candidate_terminal:
+            self._candidate_terminal.close()
+            self._candidate_terminal = None
 
     def call(
-        self, generation: int, channel: str, method: str, argument: object, timeout: float
+        self,
+        generation: int,
+        channel: str,
+        method: str,
+        argument: object,
+        timeout: float,
+        *,
+        discovery: bool = False,
     ) -> object:
         with self._lock:
             if self._fatal:
@@ -1555,6 +1649,30 @@ class _BridgeRelayController:
                     "stale_generation",
                     "The client request targets a retired relay generation.",
                     "Use the latest bridge generation and retry only if the operation is safe.",
+                )
+        started_at = time.monotonic()
+        # Cap the one-shot catalog warm-up's response wait at half the client budget (at most
+        # 10 s) so the operation keeps time of its own, then charge its real cost (send time
+        # included) against the remaining budget rather than replenishing it.
+        self._ensure_target_discovered(
+            generation, channel, method, argument,
+            min(timeout / 2, _DISCOVERY_TIMEOUT_SECONDS),
+        )
+        timeout = timeout - (time.monotonic() - started_at)
+        if timeout <= 0:
+            raise BridgeError(
+                "relay_operation_timeout",
+                "The bridge used its time budget warming the conversation catalog.",
+                "Retry the operation.",
+            )
+        with self._lock:
+            if self._fatal:
+                raise self._fatal
+            if generation != self.relay_generation or self._reconnecting:
+                raise BridgeError(
+                    "relay_reconnecting",
+                    "The bridge is reconnecting to the ZCode relay.",
+                    "Wait for the next ready generation before retrying safely.",
                 )
             rpc = self.rpc
             scoped_argument = self._scope_argument(channel, method, argument)
@@ -1588,7 +1706,7 @@ class _BridgeRelayController:
                     ) from error
                 return {"path": str(selected), "entries": directories}
             started_at = time.monotonic()
-            result = rpc.call(channel, method, scoped_argument, timeout)
+            result = rpc.call(channel, method, scoped_argument, timeout, read_only=discovery)
             if (channel, method) == ("zcode-task", "getTaskSnapshot"):
                 remaining = timeout - (time.monotonic() - started_at)
                 if remaining <= 0:
@@ -1602,8 +1720,9 @@ class _BridgeRelayController:
                 if not isinstance(result, Mapping):
                     raise BridgeError("history_schema_invalid", "ZCode returned invalid history.",
                                       "Check the conversation on the computer.")
+                # Snapshot task IDs are authorized as known strings by _scope_argument.
                 result = {**result, "voxTurnHistory": _native_turn_history(
-                    scoped_argument["taskId"], rows)}
+                    cast(str, scoped_argument["taskId"]), rows)}
             if self.config.allow_workspace_selection and (channel, method) == (
                 "zcode-task", "listTasks"
             ):
@@ -1615,7 +1734,9 @@ class _BridgeRelayController:
                 remaining = timeout - (time.monotonic() - started_at)
                 if remaining <= 0:
                     raise ZCodeRelayError("relay_operation_timeout")
-                pinned = rpc.call(channel, "listPinnedTasks", scoped_argument, remaining)
+                pinned = rpc.call(
+                    channel, "listPinnedTasks", scoped_argument, remaining, read_only=discovery
+                )
                 if not isinstance(pinned, list):
                     raise BridgeError(
                         "catalog_schema_invalid", "The pinned task catalog was invalid.",
@@ -1659,6 +1780,11 @@ class _BridgeRelayController:
         argument: object,
         handler: Callable[[object], None],
     ) -> ChannelSubscription:
+        # A saved-conversation reconcile subscribes (onDynamicSessionEvent/onDynamicTaskEvent)
+        # before any call, so listen must rediscover an undiscovered id exactly as call does.
+        self._ensure_target_discovered(
+            generation, channel, event, argument, _DISCOVERY_TIMEOUT_SECONDS
+        )
         with self._lock:
             if self._fatal:
                 raise self._fatal
@@ -1679,7 +1805,7 @@ class _BridgeRelayController:
 
     def _scope_argument(
         self, channel: str, operation: str, argument: object
-    ) -> object:
+    ) -> dict[str, object]:
         pair = (channel, operation)
         if pair not in _ALLOWED_CALLS and pair not in _ALLOWED_EVENTS:
             raise BridgeError(
@@ -1771,7 +1897,10 @@ class _BridgeRelayController:
                     "The V4 conversation command envelope is invalid.",
                     "Send only the documented bounded V4 command fields.",
                 )
-            if envelope.get("type") not in _ALLOWED_V4_COMMANDS:
+            command_type = envelope.get("type")
+            if not isinstance(command_type, str) or command_type not in _ALLOWED_V4_COMMANDS:
+                # A non-string type is unhashable; membership-testing it would raise TypeError
+                # and drop the client, so reject it as a structured error instead.
                 raise BridgeError(
                     "conversation_command_not_allowed",
                     "The V4 conversation command is not exposed by this bridge.",
@@ -1860,6 +1989,63 @@ class _BridgeRelayController:
             scoped.pop("workspaceIdentity", None)
         return scoped
 
+    def _ensure_target_discovered(
+        self, generation: int, channel: str, operation: str, argument: object, timeout: float
+    ) -> None:
+        # A phone's saved conversation can predate this bridge process (bridge restart,
+        # computer reboot): the id is real but absent from the fresh bridge's known set, so
+        # both call() and listen() would judge it out of scope before any list load warmed
+        # the catalog. Refresh the catalog once when a request targets an undiscovered id,
+        # then let the unchanged scope check decide; a genuinely foreign id is still refused.
+        with self._lock:
+            if (
+                self._fatal is not None
+                or self._reconnecting
+                or generation != self.relay_generation
+                or self.rpc is None
+                or not self._targets_undiscovered_id(channel, operation, argument)
+            ):
+                return
+        # Always warm the GLOBAL catalog (empty argument). In workspace-selection mode
+        # listTasks carrying workspace fields scopes to the prepared workspace and would never
+        # discover a task in a permitted ALTERNATE local workspace; the empty catalog lists and
+        # records every local workspace. The caller's own request is still workspace-scoped by
+        # the unchanged scope check afterwards, and foreign results remain unauthorized.
+        # Discovery is a catalog read: its timeout must not retire the relay generation. But any
+        # failed or partial refresh (a read timeout, the budget running out between the two
+        # catalog calls, a remote or catalog error) may already have updated Desktop's own task
+        # routing (listTasks remembers each task's workspace) without updating ours. Forget every
+        # discovered target, so nothing is used again until a complete catalog re-establishes
+        # it. A session known only from listSessions must then be listed again by the client.
+        try:
+            self.call(generation, "zcode-task", "listTasks", {}, timeout, discovery=True)
+        except BridgeError:
+            with self._lock:
+                self._known_task_ids.clear()
+                self._known_session_ids.clear()
+                self._task_workspaces.clear()
+
+    def _targets_undiscovered_id(self, channel: str, operation: str, argument: object) -> bool:
+        # Only a string id is a discovery candidate. A malformed (non-string, e.g. list/object)
+        # id is not hashable, so testing membership would raise; leave it to the scope check,
+        # which rejects it with a BridgeError instead of crashing the connection.
+        if not isinstance(argument, Mapping):
+            return False
+        pair = (channel, operation)
+        if pair in _TASK_ID_OPERATIONS:
+            task_id = argument.get("taskId")
+            return isinstance(task_id, str) and task_id not in self._known_task_ids
+        if pair in _SESSION_ID_OPERATIONS:
+            session_id = argument.get("sessionId")
+            return isinstance(session_id, str) and session_id not in self._known_session_ids
+        if pair == ("zcode-agent", "sendConversationCommandV4"):
+            envelope = argument.get("envelope")
+            if not isinstance(envelope, Mapping):
+                return False
+            session_id = envelope.get("sessionId")
+            return isinstance(session_id, str) and session_id not in self._known_session_ids
+        return False
+
     def _authorize_target_ids(
         self, channel: str, operation: str, argument: Mapping[str, object]
     ) -> None:
@@ -1897,6 +2083,9 @@ class _BridgeRelayController:
     def _record_authorized_result(
         self, channel: str, operation: str, result: object, argument: object = None
     ) -> None:
+        # Bindings follow the latest catalog, discovery included: Desktop's own listTasks
+        # remembers each task's workspace and routes id-only calls by it, so keeping an older
+        # binding here would make the bridge's scope check and Desktop's routing disagree.
         values: list[object] = []
         scoped_create = False
         if channel == "zcode-task" and operation == "listTasks" and isinstance(result, list):
@@ -1968,71 +2157,52 @@ class _BridgeRelayController:
         return observed_identity is None or observed_identity == configured_identity
 
     def monitor(self, timeout_seconds: float) -> None:
-        if self._fatal is not None or time.monotonic() < self._next_reconnect_at:
+        if self._fatal is not None:
+            return
+        wait = self._next_reconnect_at - time.monotonic()
+        if wait > 0:
+            time.sleep(min(timeout_seconds, wait))
             return
         terminal = self.terminal
         if terminal is None or not terminal.wait_failed(timeout_seconds):
             return
         failure = terminal.failure or ZCodeRelayError("relay_closed")
         if isinstance(failure, RelayConflictError):
-            self._fatal = BridgeError(
-                "relay_session_conflict",
-                "The official relay reported another terminal session.",
-                "Stop the bridge and retry only in an owner-approved quiet window.",
-            )
+            self._fatal = _session_conflict()
             return
         with self._lock:
             self._reconnecting = True
-        for attempt in range(1, MAX_RECONNECTS + 1):
-            self.reconnect_count += 1
-            self.last_code = "reconnecting"
-            time.sleep(min(2.0, 0.25 * (2 ** (attempt - 1))))
-            try:
-                self._connect(reconnect=True)
-                with self._lock:
-                    self._reconnecting = False
-                return
-            except RelayConflictError:
+            # Retire the failed generation first: its calls end with an unknown outcome now,
+            # and its carrier can no longer fail the controller while reconnects are tried.
+            old_rpc, self.rpc, self.protocol = self.rpc, None, None
+        if old_rpc is not None:
+            old_rpc.abort(RelayClosedError("relay_generation_replaced"))
+        self.reconnect_count += 1
+        self.last_code = "reconnecting"
+        if self.on_reconnecting is not None:
+            self.on_reconnecting()
+        # One bounded attempt per call, so the service loop can honour a stop request between
+        # attempts; the backoff grows to a minute while the relay or Desktop stays away.
+        try:
+            self._connect(reconnect=True, timeout_seconds=RECONNECT_TIMEOUT_SECONDS)
+        except RelayConflictError:
+            self._discard_candidate()
+            self._fatal = _session_conflict()
+        except Exception as error:
+            self._discard_candidate()
+            if not _transient_relay_error(error):
                 self._fatal = BridgeError(
-                    "relay_session_conflict",
-                    "The official relay reported another terminal session.",
-                    "Stop the bridge and retry only in an owner-approved quiet window.",
+                    getattr(error, "code", "relay_reconnect_failed"),
+                    "The relay could not reconnect safely.",
+                    "Check the authentication or configuration error before reconnecting.",
                 )
-                break
-            except (BridgeError, ZCodeRelayError, OSError) as error:
-                if self._candidate_terminal:
-                    self._candidate_terminal.close()
-                    self._candidate_terminal = None
-                if self._rebind_committed:
-                    self._fatal = BridgeError(
-                        "relay_reconnect_commit_failed",
-                        "The relay failed after committing a replacement bridge generation.",
-                        "Stop and retire this generation before starting a new bridge.",
-                    )
-                    break
-                transient = isinstance(error, (ConnectionError, TimeoutError, socket.gaierror)) or (
-                    isinstance(error, ZCodeRelayError) and error.code in {
-                        "websocket_closed", "websocket_io_error", "websocket_upgrade_closed",
-                        "relay_closed", "relay_io_error",
-                        "relay_auth_timeout", "relay_operation_timeout",
-                        "websocket_upgrade_retryable_408", "websocket_upgrade_retryable_429",
-                        "websocket_upgrade_retryable_500", "websocket_upgrade_retryable_502",
-                        "websocket_upgrade_retryable_503", "websocket_upgrade_retryable_504",
-                    }
-                )
-                if not transient:
-                    self._fatal = BridgeError(
-                        getattr(error, "code", "relay_reconnect_failed"),
-                        "The relay could not reconnect safely.",
-                        "Check the authentication or configuration error before reconnecting.",
-                    )
-                    break
-                continue
-        if self._fatal is None:
-            # A network outage must not permanently remove the default server. Keep the
-            # existing controller as the retry owner; mutations remain refused meanwhile.
-            self._next_reconnect_at = time.monotonic() + 60.0
-            self.last_code = "reconnecting"
+                return
+            failures = min(self.reconnect_count, 6)
+            self._next_reconnect_at = time.monotonic() + min(60.0, 2.0 * 2 ** (failures - 1))
+        else:
+            self.reconnect_count = 0
+            with self._lock:
+                self._reconnecting = False
 
     def close(self) -> None:
         with self._lock:
@@ -2045,25 +2215,50 @@ class _BridgeRelayController:
         if terminal:
             terminal.close()
 
-    def _connect(self, *, reconnect: bool) -> None:
-        if self.persisted_identity is None:
+    def _connect(self, *, reconnect: bool, timeout_seconds: float = 30.0) -> None:
+        terminal: RelayTerminal
+        v2: RelayTerminalV2 | None = None
+        if self.config.zcode_version in RELAY_V2_ZCODE_VERSIONS:
+            terminal = v2 = RelayTerminalV2()
+        elif self.persisted_identity is None:
             raise ZCodeRelayError("relay_pair_incomplete")
-        terminal = RelayTerminal(self.persisted_identity, url=self.config.relay_url)
+        else:
+            terminal = RelayTerminal(self.persisted_identity, url=self.config.relay_url)
         self._candidate_terminal = terminal
-        self._rebind_committed = False
+        # One deadline for the whole attempt, through token, handshake, bridge open and RPC setup.
+        deadline = time.monotonic() + timeout_seconds
+
+        def left(cap: float) -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ZCodeRelayError("relay_connect_timeout")
+            return min(cap, remaining)
+
         ops = RelayOpClient(terminal)
         early_frames: list[object] = []
         early_frames_lock = threading.Lock()
+        # The bridge generation this connection opens (set before workspace-bridge-open) and the
+        # protocol bound to it. Every connection opens a fresh Desktop bridge: Desktop disposes
+        # the previous bridge and starts new sequences whenever the generation changes.
+        opening: list[RelayFrameIdentity] = []
+        bound: list[AcknowledgedRelayProtocol] = []
 
         def accept(payload: object) -> None:
+            if not isinstance(payload, dict) or not isinstance(payload.get("zcode_type"), str):
+                return
+            kind = payload["zcode_type"]
             with early_frames_lock:
-                protocol = self.protocol
-                if protocol is not None and protocol.accept(payload):
+                if bound and bound[0].accept(payload):
                     return
-                if isinstance(payload, dict) and payload.get("zcode_type") in {
-                    "rpc-frame",
-                    "rpc-frame-ack",
-                }:
+                if kind in {"rpc-frame", "rpc-frame-ack"}:
+                    # Buffer only frames for the bridge being opened and not yet bound. Frames of
+                    # a previous bridge, which Desktop may still flush, are dropped.
+                    if (
+                        bound
+                        or not opening
+                        or payload.get("bridgeSessionId") != opening[0].bridge_session_id
+                    ):
+                        return
                     if len(early_frames) >= 16:
                         self._fatal = BridgeError(
                             "relay_early_frame_overflow",
@@ -2073,8 +2268,21 @@ class _BridgeRelayController:
                     else:
                         early_frames.append(payload)
                     return
-            if not ops.accept(payload) and isinstance(payload, dict):
-                kind = payload.get("zcode_type")
+            if not ops.accept(payload):
+                if kind == "app-error" and payload.get("reason") == "desktop-disconnected":
+                    # Desktop stopped its remote control: reconnect like any relay loss.
+                    terminal.fail(RelayClosedError("relay_desktop_offline"))
+                    return
+                if kind == "bridge-degraded" and not (
+                    opening
+                    and payload.get("bridgeSessionId") == opening[0].bridge_session_id
+                    and payload.get("bridgeGeneration", opening[0].bridge_generation)
+                    == opening[0].bridge_generation
+                ):
+                    # Desktop 4.x invalidates the previous terminal's bridge when a terminal
+                    # connects (`terminal-owner-ended`), including this bridge's own older
+                    # generation on reconnect. Only the generation being opened here counts.
+                    return
                 if kind in {"bridge-degraded", "app-error"}:
                     self._fatal = BridgeError(
                         "relay_schema_or_transport_error",
@@ -2083,8 +2291,14 @@ class _BridgeRelayController:
                     )
 
         terminal.set_payload_handler(accept)
-        terminal.connect()
-        bootstrap = ops.request("bootstrap-request")
+        if v2 is not None:
+            # A reconnect must reach the same account and Desktop device; checked before login.
+            v2.connect(left(30.0), expected_identity=self._relay_identity)
+            if self._relay_identity is None:
+                self._relay_identity = v2.login_identity
+        else:
+            terminal.connect(left(30.0))
+        bootstrap = ops.request("bootstrap-request", timeout_seconds=left(30.0))
         result = bootstrap.get("result")
         if not isinstance(result, dict) or not isinstance(result.get("workspaces"), list):
             terminal.close()
@@ -2112,28 +2326,21 @@ class _BridgeRelayController:
             else None
         )
         _pin_relay_workspace(self.config, workspace_key, normalized_identity)
-        if reconnect:
-            if workspace_key != self.workspace_key:
-                terminal.close()
-                raise ZCodeRelayError("bridge_workspace_identity_drift")
-            ops.request("workspace-reconnect-request", {"workspaceKey": workspace_key})
-            if self.bridge_identity is None:
-                raise ZCodeRelayError("bridge_identity_missing")
-            requested_identity = RelayFrameIdentity(
-                self.bridge_identity.bridge_session_id,
-                (self.bridge_identity.bridge_generation or 0) + 1,
-                self.bridge_identity.recovery_id,
-            )
-        else:
-            requested_identity = RelayFrameIdentity(
-                f"agenttools-{secrets.token_hex(16)}",
-                1,
-                f"agenttools-{secrets.token_hex(16)}",
-            )
+        if reconnect and workspace_key != self.workspace_key:
+            terminal.close()
+            raise ZCodeRelayError("bridge_workspace_identity_drift")
+        # Desktop's own web terminal recovers the same way: a new bridge session, not
+        # `workspace-reconnect-request`, which its renderer refuses for a local workspace.
+        requested_identity = RelayFrameIdentity(
+            f"agenttools-{secrets.token_hex(16)}",
+            1,
+            f"agenttools-{secrets.token_hex(16)}",
+        )
+        opening.append(requested_identity)
         ready = ops.request(
             "workspace-bridge-open",
             {**requested_identity.to_wire(), "workspaceKey": workspace_key},
-            timeout_seconds=45.0,
+            timeout_seconds=left(45.0),
         )
         bridge = ready.get("bridge")
         ready_result = ready.get("result")
@@ -2168,64 +2375,93 @@ class _BridgeRelayController:
         if frame_identity != requested_identity:
             terminal.close()
             raise ZCodeRelayError("bridge_identity_drift")
-        with early_frames_lock:
-            if reconnect and self.protocol is not None:
-                self._rebind_committed = True
-                self.protocol.rebind(frame_identity, terminal.send_payload)
-                self.protocol.replay_unacknowledged()
-                rpc = self.rpc
-                if rpc is None:
-                    raise ZCodeRelayError("channel_missing")
-            else:
-                protocol = AcknowledgedRelayProtocol(frame_identity, terminal.send_payload)
-                protocol.on_degraded(
-                    lambda code: setattr(
-                        self,
-                        "_fatal",
-                        BridgeError(
-                            code,
-                            "The official relay carrier degraded.",
-                            "Stop and re-verify the pinned carrier before restarting.",
-                        ),
-                    )
+        protocol = AcknowledgedRelayProtocol(frame_identity, terminal.send_payload)
+
+        def degraded(code: str) -> None:
+            # The live generation's carrier fails the bridge; a candidate's fails only its own
+            # connection attempt; a retired one (aborted on replacement) is ignored.
+            if self.protocol is protocol:
+                self._fatal = BridgeError(
+                    code,
+                    "The official relay carrier degraded.",
+                    "Stop and re-verify the pinned carrier before restarting.",
                 )
-                self.protocol = protocol
-                rpc = ChannelRpcClient(protocol)
-                self.rpc = rpc
+            elif self._candidate_terminal is terminal:
+                terminal.fail(ZCodeRelayError(code))
+
+        protocol.on_degraded(degraded)
+        rpc = ChannelRpcClient(protocol)
+        with early_frames_lock:
+            bound.append(protocol)
             pending_early_frames = tuple(early_frames)
             early_frames.clear()
             for payload in pending_early_frames:
-                if not self.protocol.accept(payload):
+                if not protocol.accept(payload):
                     terminal.close()
                     raise ZCodeRelayError("bridge_early_frame_identity_drift")
         if self._fatal:
             terminal.close()
             raise self._fatal
-        rpc.wait_initialized(30.0)
-        hello = rpc.call("zcode-agent", "helloConversationV4", None, 30.0)
-        if (
-            not isinstance(hello, dict)
-            or hello.get("protocolVersion") != EXPECTED_CONVERSATION_PROTOCOL
-            or hello.get("clientMode") != "web-remote-replayable"
-            or hello.get("deliveryProfile") != "replayable"
-        ):
-            terminal.close()
-            raise ZCodeRelayError("conversation_schema_drift")
-        rpc.call(
-            "zcode-agent",
-            "initializeConversationV4",
-            {
-                "kind": "clientHello",
-                "protocolVersion": EXPECTED_CONVERSATION_PROTOCOL,
-                "clientId": self._client_id,
-                "clientKind": "web",
-                "appVersion": "agent-tools-zcode-bridge/1",
-            },
-            30.0,
-        )
-        old_terminal = self.terminal
+        setup_done = threading.Event()
+
+        def abort_setup_on_terminal_failure() -> None:
+            # Until commit, a failed candidate terminal (KICKED, lost socket) ends the setup calls
+            # at once instead of leaving them to their timeouts.
+            while not setup_done.is_set():
+                if terminal.wait_failed(0.25) and not setup_done.is_set():
+                    rpc.abort(terminal.failure or RelayClosedError("relay_closed"))
+                    return
+
+        threading.Thread(target=abort_setup_on_terminal_failure, daemon=True).start()
+        try:
+            rpc.wait_initialized(left(30.0))
+            hello = rpc.call("zcode-agent", "helloConversationV4", None, left(30.0))
+            if (
+                not isinstance(hello, dict)
+                or hello.get("protocolVersion") != EXPECTED_CONVERSATION_PROTOCOL
+                or hello.get("clientMode") != "web-remote-replayable"
+                or hello.get("deliveryProfile") != "replayable"
+            ):
+                terminal.close()
+                raise ZCodeRelayError("conversation_schema_drift")
+            rpc.call(
+                "zcode-agent",
+                "initializeConversationV4",
+                {
+                    "kind": "clientHello",
+                    "protocolVersion": EXPECTED_CONVERSATION_PROTOCOL,
+                    "clientId": self._client_id,
+                    "clientKind": "web",
+                    "appVersion": "agent-tools-zcode-bridge/1",
+                },
+                left(30.0),
+            )
+        except ZCodeRelayError as error:
+            # The channel client does not watch the terminal: report a KICKED or a lost socket
+            # as itself, not as the RPC timeout it caused. A setup call that timed out on a
+            # healthy candidate ran out of this attempt's budget; nothing the owner asked for
+            # was sent yet, so that is a connect timeout to retry, not a carrier failure.
+            failure = terminal.failure
+            if isinstance(failure, RelayConflictError):
+                raise failure from None
+            setup_codes = {
+                "channel_initialize_timeout", "channel_request_outcome_unknown",
+                "channel_read_timeout",
+            }
+            if error.code in setup_codes and (failure is None or failure.code in setup_codes):
+                raise ZCodeRelayError("relay_connect_timeout") from None
+            if failure is not None:
+                raise failure from None
+            raise
+        finally:
+            setup_done.set()
+        if terminal.failure is not None:
+            raise terminal.failure
         with self._lock:
+            old_terminal, old_rpc = self.terminal, self.rpc
             self.terminal = terminal
+            self.protocol = protocol
+            self.rpc = rpc
             self.workspace = workspace
             self.workspace_key = workspace_key
             self.bridge_identity = frame_identity
@@ -2233,7 +2469,9 @@ class _BridgeRelayController:
             self.last_code = "ready"
             generation = self.relay_generation
             self._candidate_terminal = None
-            self._rebind_committed = False
+        if old_rpc and old_rpc is not rpc:
+            # Desktop has disposed that bridge: calls still in flight have an unknown outcome.
+            old_rpc.abort(RelayClosedError("relay_generation_replaced"))
         if old_terminal and old_terminal is not terminal:
             old_terminal.close()
         for handler in tuple(self._generation_handlers):
@@ -2266,15 +2504,22 @@ class _BridgeService:
             if self.client_connected or self.stopping:
                 return False
             self.client_connected = True
-        self.publish("ready", "ready")
+        self._publish_occupancy()
         return True
+
+    def _publish_occupancy(self) -> None:
+        # Client occupancy changes must not report a reconnecting relay as ready.
+        if self.controller.last_code == "reconnecting":
+            self.publish("reconnecting", "reconnecting")
+        else:
+            self.publish("ready", "ready")
 
     def release_client(self) -> None:
         with self._client_lock:
             self.client_connected = False
             should_publish = not self.stopping
         if should_publish:
-            self.publish("ready", "ready")
+            self._publish_occupancy()
 
     def mark_stopping(self) -> None:
         with self._client_lock:
@@ -2835,6 +3080,12 @@ def _run_service(root: Path, launch_id: str, expected_config_sha256: str) -> int
     )
     controller = _BridgeRelayController(config)
     service = _BridgeService(config, initial, controller)
+
+    def publish_reconnecting() -> None:
+        if service.state.phase != "reconnecting":
+            service.publish("reconnecting", "reconnecting")
+
+    controller.on_reconnecting = publish_reconnecting
     service.publish("relay_connecting", "relay_connecting")
     normal_stop = False
     server_thread: threading.Thread | None = None
@@ -2856,7 +3107,8 @@ def _run_service(root: Path, launch_id: str, expected_config_sha256: str) -> int
             if controller.fatal:
                 raise controller.fatal
             if controller.last_code == "reconnecting":
-                service.publish("reconnecting", "reconnecting")
+                if service.state.phase != "reconnecting":
+                    service.publish("reconnecting", "reconnecting")
             elif (
                 service.state.phase != "ready"
                 or service.state.relay_generation != controller.relay_generation

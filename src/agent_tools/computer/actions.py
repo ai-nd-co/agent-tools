@@ -209,7 +209,7 @@ class NamedComputerMutationMutex:
     def release(self, lease: NativeMutexLease) -> None:
         if not lease.acquired or not lease.handle:
             return
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
         kernel32.ReleaseMutex.argtypes = (wintypes.HANDLE,)
         kernel32.ReleaseMutex.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
@@ -2857,7 +2857,7 @@ def _notification_environment() -> dict[str, str]:
 def _read_notification_pipe(stream: Any) -> tuple[bytes, bool]:
     import msvcrt
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
     kernel32.PeekNamedPipe.argtypes = (
         wintypes.HANDLE,
         wintypes.LPVOID,
@@ -2867,10 +2867,10 @@ def _read_notification_pipe(stream: Any) -> tuple[bytes, bool]:
         wintypes.LPDWORD,
     )
     kernel32.PeekNamedPipe.restype = wintypes.BOOL
-    handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))  # type: ignore[attr-defined,unused-ignore]
     available = wintypes.DWORD()
     if not kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
-        error = ctypes.get_last_error()
+        error = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
         if error in {109, 232}:
             return b"", True
         raise OSError(error, "PeekNamedPipe failed")

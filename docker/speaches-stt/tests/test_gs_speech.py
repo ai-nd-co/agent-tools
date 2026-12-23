@@ -144,15 +144,483 @@ class BatchSizeTest(unittest.TestCase):
         )
 
 
+class BatchedFallbackTest(unittest.TestCase):
+    """Per-chunk fallback wrapper for BatchedInferencePipeline.generate_segment_batched."""
+
+    @staticmethod
+    def _options(**overrides):  # noqa: ANN003, ANN205
+        from dataclasses import dataclass
+
+        @dataclass
+        class Opts:
+            beam_size: int = 5
+            best_of: int = 5
+            patience: float = 1.0
+            length_penalty: float = 1.0
+            repetition_penalty: float = 1.0
+            no_repeat_ngram_size: int = 0
+            log_prob_threshold: float | None = -1.0
+            no_speech_threshold: float | None = 0.6
+            compression_ratio_threshold: float | None = 2.4
+            condition_on_previous_text: bool = False
+            prompt_reset_on_temperature: float = 0.5
+            temperatures: list[float] = None  # type: ignore[assignment]
+            initial_prompt: str | list[int] | None = None
+            prefix: str | None = None
+            suppress_blank: bool = True
+            suppress_tokens: list[int] | None = None
+            without_timestamps: bool = True
+            max_initial_timestamp: float = 0.0
+            word_timestamps: bool = False
+            prepend_punctuations: str = ""
+            append_punctuations: str = ""
+            multilingual: bool = False
+            max_new_tokens: int | None = None
+            clip_timestamps: object = None
+            hallucination_silence_threshold: float | None = None
+            hotwords: str | None = None
+
+        opts = Opts(temperatures=[0.0])
+        for k, v in overrides.items():
+            setattr(opts, k, v)
+        return opts
+
+    @staticmethod
+    def _tokenizer(vocab: dict[int, str]):  # noqa: ANN205
+        class _InnerTok:
+            def token_to_id(self, s: str) -> int:
+                return {"<|ru|>": 900, "<|en|>": 901, "<|lv|>": 902}.get(s, 999)
+
+        class _Tok:
+            language = 50259
+            sot_sequence = (50258, 50259, 50359)
+            tokenizer = _InnerTok()
+
+            def decode(self, tokens: list[int]) -> str:
+                return "".join(vocab.get(t, f"w{t} ") for t in tokens)
+
+            def encode(self, text: str) -> list[int]:
+                return [100 + i for i, _ in enumerate(text.split())]
+
+        return _Tok()
+
+    @staticmethod
+    def _result(tokens: list[int], no_speech_prob: float = 0.05):  # noqa: ANN205
+        return type("Res", (), {"sequences_ids": [tokens], "no_speech_prob": no_speech_prob})()
+
+    def _pipeline(
+        self,
+        fallback_answers: list[tuple[list[int], float, float, float] | Exception],
+        *,
+        encode_error: Exception | None = None,
+        detect_probs: list[tuple[str, float]] | None = None,
+    ):  # noqa: ANN201
+        calls: list[dict] = []
+        encoded: list[int] = []
+        answers = list(fallback_answers)
+        probs = detect_probs or [("<|ru|>", 0.99)]
+
+        class _InnerModel:
+            def detect_language(self, _enc):  # noqa: ANN001, ANN202
+                return [probs]
+
+        class _Model:
+            max_length = 448
+            model = _InnerModel()
+
+            def get_prompt(
+                self,
+                tokenizer,  # noqa: ANN001
+                previous_tokens,  # noqa: ANN001
+                without_timestamps: bool = False,
+                prefix: str | None = None,
+                hotwords: str | None = None,
+            ) -> list[int]:
+                # Match WhisperModel.get_prompt ordering: previous_tokens precede sot_sequence.
+                out = list(previous_tokens) + [50258, 50259, 50359]
+                if without_timestamps:
+                    out.append(50363)
+                return out
+
+            def encode(self, feat):  # noqa: ANN001, ANN202
+                if encode_error is not None:
+                    raise encode_error
+                encoded.append(int(feat[0, 0]))
+                return ("enc", int(feat[0, 0]))
+
+            def generate_with_fallback(self, enc, prompt, tokenizer, options):  # noqa: ANN001, ANN202
+                calls.append(
+                    {
+                        "enc": enc,
+                        "prompt": list(prompt),
+                        "temperatures": list(options.temperatures),
+                        "repetition_penalty": options.repetition_penalty,
+                        "no_repeat_ngram_size": options.no_repeat_ngram_size,
+                    }
+                )
+                nxt = answers.pop(0)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                toks, lp, nsp, cr = nxt
+                return BatchedFallbackTest._result(toks, nsp), lp, options.temperatures[0], cr
+
+        pipe = type("Pipe", (), {"model": _Model()})()
+        return pipe, calls, encoded
+
+    def test_clean_batch_has_zero_fallback_calls(self) -> None:
+        pipe, calls, encoded = self._pipeline([])
+        vocab = {1: "The quick brown fox jumps over the lazy dog."}
+        features = np.zeros((2, 80, 10), dtype=np.float32)
+        orig_out = [
+            {"avg_logprob": -0.15, "no_speech_prob": 0.01, "tokens": [1]},
+            {"avg_logprob": -0.20, "no_speech_prob": 0.02, "tokens": [1]},
+        ]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+        enc, out = wrapped(pipe, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(enc, "batch_enc")
+        self.assertEqual(out, orig_out)
+        self.assertEqual(calls, [])
+        self.assertEqual(encoded, [])
+
+    def test_repetition_loop_is_retried_and_recovered(self) -> None:
+        clean_text = "предпред создавать позицию и проверять логику между сменами"
+        vocab = {1: "Normal sentence here.", 2: "пред", 3: clean_text}
+        clean_cr = ext.compression_ratio(clean_text)
+        pipe, calls, encoded = self._pipeline([([3], -0.25, 0.02, clean_cr)])
+        features = np.zeros((2, 80, 10), dtype=np.float32)
+        features[0, 0, 0] = 10.0
+        features[1, 0, 0] = 20.0
+        orig_out = [
+            {"avg_logprob": -0.18, "no_speech_prob": 0.01, "tokens": [1]},
+            {"avg_logprob": -0.12, "no_speech_prob": 0.01, "tokens": [2] * 444},
+        ]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+        with self.assertLogs("gs_speech", level="WARNING") as logs:
+            enc, out = wrapped(pipe, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(enc, "batch_enc")
+        self.assertEqual(encoded, [20])  # only chunk 2 re-encoded
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["temperatures"], [0.2, 0.4, 0.6, 0.8, 1.0])
+        self.assertEqual(out[0], orig_out[0])
+        self.assertEqual(out[1]["tokens"], [3])  # recovered even though lp -0.25 < looped -0.12
+        self.assertAlmostEqual(out[1]["avg_logprob"], -0.25)
+        self.assertNotIn("пред", "\n".join(logs.output))  # privacy: no transcript text in logs
+        self.assertIn("cr+cap -> temp", "\n".join(logs.output))
+
+    def test_last_resort_penalized_pass_runs_when_temp_fallback_still_loops(self) -> None:
+        clean_text = "Recovered clean speech after repetition penalty kicked in."
+        vocab = {2: "пред", 3: clean_text}
+        loop_cr = ext.compression_ratio("пред" * 109)
+        clean_cr = ext.compression_ratio(clean_text)
+        pipe, calls, _ = self._pipeline(
+            [
+                ([2] * 109, -0.15, 0.01, loop_cr),  # temp fallback still looped
+                ([3], -0.35, 0.02, clean_cr),  # penalized pass broke the loop
+            ]
+        )
+        features = np.ones((1, 80, 10), dtype=np.float32)
+        orig_out = [{"avg_logprob": -0.10, "no_speech_prob": 0.01, "tokens": [2] * 109}]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+        with self.assertLogs("gs_speech", level="WARNING") as logs:
+            _, out = wrapped(pipe, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["temperatures"], [0.0, 0.2, 0.4, 0.6])
+        self.assertEqual(calls[1]["repetition_penalty"], 1.1)
+        self.assertEqual(calls[1]["no_repeat_ngram_size"], 5)
+        self.assertEqual(out[0]["tokens"], [3])
+        self.assertIn("cr -> penalized", "\n".join(logs.output))
+
+    def test_token_cap_triggers_even_with_normal_compression_ratio(self) -> None:
+        # 440 high-entropy tokens -> CR <= 2.4, so only the 448-4=444 cap triggers fallback.
+        import hashlib
+
+        vocab = {i: hashlib.sha256(str(i).encode()).hexdigest()[:12] + " " for i in range(1, 450)}
+        vocab[999] = "Short complete chunk decoded cleanly."
+        clean_cr = ext.compression_ratio(vocab[999])
+        pipe, calls, _ = self._pipeline([([999], -0.22, 0.01, clean_cr)])
+        features = np.ones((1, 80, 10), dtype=np.float32)
+        orig_out = [
+            {"avg_logprob": -0.20, "no_speech_prob": 0.01, "tokens": list(range(1, 441))}
+        ]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+        with self.assertLogs("gs_speech", level="WARNING") as logs:
+            _, out = wrapped(pipe, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out[0]["tokens"], [999])
+        self.assertIn("(cap -> temp;", "\n".join(logs.output))
+
+    def test_low_logprob_skips_silence_but_retries_speech_and_keeps_better_original(self) -> None:
+        vocab = {1: "Quiet background noise.", 2: "Garbled audio."}
+        pipe, calls, _ = self._pipeline([([2], -1.40, 0.10, 1.3)])
+        features = np.ones((2, 80, 10), dtype=np.float32)
+        orig_out = [
+            {"avg_logprob": -1.30, "no_speech_prob": 0.85, "tokens": [1]},  # silence -> skip
+            {"avg_logprob": -1.15, "no_speech_prob": 0.10, "tokens": [1]},  # speech -> retry
+        ]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+        _, out = wrapped(pipe, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls), 1)  # only chunk 2 retried
+        self.assertEqual(out[0], orig_out[0])
+        self.assertEqual(out[1]["tokens"], [1])  # original -1.15 beat worse fallback -1.40
+
+    def test_multilingual_and_nonzero_temperature_and_parse_bool(self) -> None:
+        self.assertTrue(ext.parse_bool(None, default=True))
+        self.assertTrue(ext.parse_bool("1", default=False))
+        self.assertFalse(ext.parse_bool("0", default=True))
+        with self.assertRaises(ValueError):
+            ext.parse_bool("maybe")
+
+        vocab = {2: "пред", 3: "clean output"}
+        pipe, calls, _ = self._pipeline(
+            [([3], -0.2, 0.01, 1.2)],
+            detect_probs=[("<|lv|>", 0.6), ("<|en|>", 0.3), ("<|ru|>", 0.1)],
+        )
+        features = np.ones((1, 80, 10), dtype=np.float32)
+        orig_out = [{"avg_logprob": -0.1, "no_speech_prob": 0.01, "tokens": [2] * 100}]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+        # Token-list initial_prompt containing 50259 before sot_sequence must not be overwritten.
+        opts = self._options(
+            temperatures=[0.4], multilingual=True, initial_prompt=[50259, 100]
+        )
+        with ext.restricted_languages(frozenset({"en", "ru"})):
+            _, out = wrapped(pipe, features, self._tokenizer(vocab), opts)
+        self.assertEqual(calls[0]["temperatures"], [0.6, 0.8, 1.0])
+        self.assertEqual(calls[0]["prompt"][0], 50259)  # initial_prompt token preserved
+        self.assertEqual(calls[0]["prompt"][3], 901)  # restricted to en (901), not lv (902)
+        self.assertEqual(out[0]["tokens"], [3])
+
+    def test_blank_and_timestamp_only_retries_never_erase_speech(self) -> None:
+        # Codex P1 regression: blank/whitespace retry (cr=0.0) must not beat truncated speech.
+        import hashlib
+
+        vocab = {i: hashlib.sha256(str(i).encode()).hexdigest()[:12] + " " for i in range(1, 450)}
+        vocab[50364] = ""  # timestamp-only token decodes to blank
+        vocab[999] = "Recovered real speech."
+        # Case 1: temp returns empty [], penalized recovers speech -> penalized wins.
+        pipe, calls, _ = self._pipeline(
+            [
+                ([], -1.50, 0.05, 0.0),
+                ([999], -0.30, 0.02, ext.compression_ratio(vocab[999])),
+            ]
+        )
+        features = np.ones((1, 80, 10), dtype=np.float32)
+        orig_toks = list(range(1, 441))
+        orig_out = [{"avg_logprob": -0.20, "no_speech_prob": 0.01, "tokens": orig_toks}]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+        _, out = wrapped(pipe, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(out[0]["tokens"], [999])
+
+        # Case 2: both temp (empty) and penalized (timestamp-only) return blank -> keep original.
+        pipe2, calls2, _ = self._pipeline(
+            [
+                ([], -0.10, 0.01, 0.0),
+                ([50364, 50364], -0.10, 0.01, 0.0),
+            ]
+        )
+        _, out2 = wrapped(pipe2, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls2), 2)
+        self.assertEqual(out2[0]["tokens"], orig_toks)
+
+        # Case 3 (Codex r2 P1): punctuation-only ("...") and silence-like (low lp + high nsp)
+        # retries must trigger penalized recovery and never erase original speech.
+        vocab[500] = "..."
+        vocab[501] = "quiet ghost"
+        pipe3, calls3, _ = self._pipeline(
+            [
+                ([500], -1.50, 0.85, ext.compression_ratio("...")),
+                ([501], -1.50, 0.85, ext.compression_ratio("quiet ghost")),
+            ]
+        )
+        _, out3 = wrapped(pipe3, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls3), 2)
+        self.assertEqual(out3[0]["tokens"], orig_toks)
+
+        # Case 4: punctuation-only temp retry followed by penalized speech -> penalized wins.
+        pipe4, calls4, _ = self._pipeline(
+            [
+                ([500], -0.10, 0.01, ext.compression_ratio("...")),
+                ([999], -0.30, 0.02, ext.compression_ratio(vocab[999])),
+            ]
+        )
+        _, out4 = wrapped(pipe4, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls4), 2)
+        self.assertEqual(out4[0]["tokens"], [999])
+
+        # Case 5 (Codex r3 P2): unusable silence-like retry must not inject words into a
+        # non-speech original (repetitive punctuation exceeding CR threshold).
+        orig_punct = [{"avg_logprob": -1.70, "no_speech_prob": 0.85, "tokens": [500] * 100}]
+        wrapped_punct = ext.with_batched_fallback(
+            lambda self, f, t, o: ("batch_enc", list(orig_punct))
+        )
+        pipe5, calls5, _ = self._pipeline(
+            [([501], -1.50, 0.85, ext.compression_ratio("quiet ghost"))]
+        )
+        _, out5 = wrapped_punct(pipe5, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls5), 1)
+        self.assertEqual(out5[0]["tokens"], [500] * 100)
+
+    def test_retry_exceptions_are_isolated_per_chunk(self) -> None:
+        # Codex P2 regression: failure in encode/temp/penalized must not abort clean chunks.
+        vocab = {1: "Clean first chunk.", 2: "пред", 3: "Recovered after temp error.", 4: "пред!"}
+        features = np.zeros((2, 80, 10), dtype=np.float32)
+        orig_out = [
+            {"avg_logprob": -0.15, "no_speech_prob": 0.01, "tokens": [1]},
+            {"avg_logprob": -0.10, "no_speech_prob": 0.01, "tokens": [2] * 109},
+        ]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+
+        # Encode failure keeps original chunk 2 and untouched chunk 1.
+        pipe_enc, _, _ = self._pipeline([], encode_error=RuntimeError("encode boom"))
+        with self.assertLogs("gs_speech", level="WARNING") as logs:
+            _, out = wrapped(pipe_enc, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(out, orig_out)
+        self.assertIn("encode/prompt failed (RuntimeError)", "\n".join(logs.output))
+        self.assertNotIn("пред", "\n".join(logs.output))
+
+        # Temp failure still runs penalized recovery; penalized success wins.
+        pipe_t, calls_t, _ = self._pipeline(
+            [
+                RuntimeError("temp boom"),
+                ([3], -0.25, 0.02, ext.compression_ratio(vocab[3])),
+            ]
+        )
+        _, out_t = wrapped(pipe_t, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls_t), 2)
+        self.assertEqual(out_t[0], orig_out[0])
+        self.assertEqual(out_t[1]["tokens"], [3])
+
+        # Penalized failure keeps the better prior candidate (distinguishable tokens + metadata).
+        temp_toks = [4] * 10  # lower CR than [2]*109, still >2.4 so penalized runs
+        pipe_p, calls_p, _ = self._pipeline(
+            [
+                (temp_toks, -0.22, 0.03, 3.0),
+                RuntimeError("pen boom"),
+            ]
+        )
+        _, out_p = wrapped(pipe_p, features, self._tokenizer(vocab), self._options())
+        self.assertEqual(len(calls_p), 2)
+        self.assertEqual(out_p[0], orig_out[0])
+        self.assertEqual(out_p[1]["tokens"], temp_toks)
+        self.assertAlmostEqual(out_p[1]["avg_logprob"], -0.22)
+        self.assertAlmostEqual(out_p[1]["no_speech_prob"], 0.03)
+
+    def test_resource_error_stops_penalized_and_remaining_batch_retries(self) -> None:
+        # Codex r2 P2 regression: OOM/CUDA errors must not trigger penalized or further GPU work.
+        vocab = {2: "пред"}
+        features = np.zeros((2, 80, 10), dtype=np.float32)
+        orig_out = [
+            {"avg_logprob": -0.10, "no_speech_prob": 0.01, "tokens": [2] * 109},
+            {"avg_logprob": -0.10, "no_speech_prob": 0.01, "tokens": [2] * 109},
+        ]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+
+        for err in (MemoryError(), RuntimeError("CUDA failed with error out of memory")):
+            pipe, calls, encoded = self._pipeline([err])
+            with self.assertLogs("gs_speech", level="WARNING") as logs:
+                _, out = wrapped(pipe, features, self._tokenizer(vocab), self._options())
+            self.assertEqual(len(calls), 1)  # no penalized retry, and chunk 2 not attempted
+            self.assertEqual(len(encoded), 1)
+            self.assertEqual(out, orig_out)
+            self.assertIn("stopping optional retries for batch", "\n".join(logs.output))
+            self.assertNotIn("out of memory", "\n".join(logs.output))  # exception text not logged
+
+        # Codex r3 P2: MemoryError during chunk 1 analysis must stop chunk 2 recovery too.
+        class _OomTok:
+            language = 50259
+            sot_sequence = (50258, 50259, 50359)
+
+            def decode(self, tokens: list[int]) -> str:
+                raise MemoryError("oom during decode")
+
+            def encode(self, text: str) -> list[int]:
+                return []
+
+        pipe_oom, calls_oom, enc_oom = self._pipeline([])
+        with self.assertLogs("gs_speech", level="WARNING") as logs:
+            _, out_oom = wrapped(pipe_oom, features, _OomTok(), self._options())
+        self.assertEqual(calls_oom, [])
+        self.assertEqual(enc_oom, [])
+        self.assertEqual(out_oom, orig_out)
+        self.assertIn("analysis hit resource error (MemoryError)", "\n".join(logs.output))
+
+        # String initial_prompt also works cleanly during fallback.
+        vocab2 = {2: "пред", 3: "clean"}
+        pipe_str, calls_str, _ = self._pipeline([([3], -0.2, 0.01, 1.1)])
+        wrapped2 = ext.with_batched_fallback(
+            lambda self, f, t, o: ("batch_enc", [dict(orig_out[0])])
+        )
+        _, out_str = wrapped2(
+            pipe_str,
+            features[:1],
+            self._tokenizer(vocab2),
+            self._options(initial_prompt="DOT ELD"),
+        )
+        self.assertEqual(calls_str[0]["prompt"][:2], [100, 101])
+        self.assertEqual(out_str[0]["tokens"], [3])
+
+    def test_cap_boundaries_and_custom_ngram_and_disabled_thresholds(self) -> None:
+        # Exact 4-token cap margin for budgets > 4, full budget when <= 4.
+        self.assertFalse(ext._hit_cap(4, 439, 448))  # noqa: SLF001
+        self.assertTrue(ext._hit_cap(4, 440, 448))  # noqa: SLF001
+        self.assertFalse(ext._hit_cap(4, 15, 24))  # noqa: SLF001 - budget=20
+        self.assertTrue(ext._hit_cap(4, 16, 24))  # noqa: SLF001 - budget=20
+        self.assertFalse(ext._hit_cap(4, 3, 8))  # noqa: SLF001 - budget=4
+        self.assertTrue(ext._hit_cap(4, 4, 8))  # noqa: SLF001 - budget=4
+
+        # Custom no_repeat_ngram_size=8 tightens to 5 in penalized pass; 3 stays 3.
+        vocab = {2: "пред", 3: "Clean speech."}
+        loop_cr = ext.compression_ratio("пред" * 109)
+        clean_cr = ext.compression_ratio(vocab[3])
+        features = np.ones((1, 80, 10), dtype=np.float32)
+        orig_out = [{"avg_logprob": -0.10, "no_speech_prob": 0.01, "tokens": [2] * 109}]
+        wrapped = ext.with_batched_fallback(lambda self, f, t, o: ("batch_enc", list(orig_out)))
+        for start_ngram, want_ngram in ((8, 5), (3, 3), (0, 5)):
+            pipe, calls, _ = self._pipeline(
+                [([2] * 109, -0.15, 0.01, loop_cr), ([3], -0.25, 0.02, clean_cr)]
+            )
+            opts = self._options(no_repeat_ngram_size=start_ngram)
+            wrapped(pipe, features, self._tokenizer(vocab), opts)
+            self.assertEqual(calls[1]["no_repeat_ngram_size"], want_ngram)
+
+        # Disabled CR and LP thresholds still trigger on cap even when no_speech_prob is high.
+        opts_none = self._options(
+            compression_ratio_threshold=None, log_prob_threshold=None, max_new_tokens=20
+        )
+        self.assertEqual(ext._fallback_reasons(99.0, -5.0, 0.99, True, opts_none), ["cap"])  # noqa: SLF001
+
+    def test_real_signatures_and_compression_ratio(self) -> None:
+        import inspect
+
+        from faster_whisper import BatchedInferencePipeline, WhisperModel
+        from faster_whisper.transcribe import get_compression_ratio
+
+        self.assertEqual(
+            list(inspect.signature(BatchedInferencePipeline.generate_segment_batched).parameters),
+            ["self", "features", "tokenizer", "options"],
+        )
+        self.assertEqual(
+            list(inspect.signature(WhisperModel.generate_with_fallback).parameters),
+            ["self", "encoder_output", "prompt", "tokenizer", "options"],
+        )
+        self.assertIn("hotwords", inspect.signature(WhisperModel.get_prompt).parameters)
+        self.assertIn("prefix", inspect.signature(WhisperModel.get_prompt).parameters)
+        for sample in ("", "hello world", "пред" * 109):
+            self.assertAlmostEqual(
+                ext.compression_ratio(sample), get_compression_ratio(sample), places=9
+            )
+
+
 class InstallTest(unittest.TestCase):
     """Against the real Speaches classes in this image."""
 
     def test_install_wraps_and_refuses(self) -> None:
-        from faster_whisper import WhisperModel
+        from faster_whisper import BatchedInferencePipeline, WhisperModel
         from speaches.executors.shared.base_model_manager import BaseModelManager
         from speaches.executors.whisper import WhisperModelManager
 
         orig_detect = WhisperModel.detect_language
+        orig_batched = BatchedInferencePipeline.generate_segment_batched
         state = ext.install(
             {
                 "GS_WHISPER_PERMITS": "1",
@@ -162,10 +630,12 @@ class InstallTest(unittest.TestCase):
         )
         self.assertIs(ext.install({}), state)  # second call is a no-op
         self.assertEqual(state.langs, frozenset({"en", "ru"}))
+        self.assertTrue(state.fallback)
         self.assertTrue(
             hasattr(WhisperModelManager.handle_non_streaming_transcription_request, "__wrapped__")
         )
         self.assertIs(WhisperModel.detect_language.__wrapped__, orig_detect)
+        self.assertIs(BatchedInferencePipeline.generate_segment_batched.__wrapped__, orig_batched)
 
         class Dummy(BaseModelManager):
             def _load_fn(self, model_id: str) -> str:

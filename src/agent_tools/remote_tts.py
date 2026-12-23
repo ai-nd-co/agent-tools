@@ -37,7 +37,7 @@ ENV_REMOTE_TTS_RU_VOICE = "AGENT_TOOLS_REMOTE_TTS_RU_VOICE"
 ENV_REMOTE_TTS_TIMEOUT = "AGENT_TOOLS_REMOTE_TTS_TIMEOUT_SECONDS"
 
 SUPPORTED_TTS_BACKENDS = ("auto", "remote", "local")
-DEFAULT_SPEECH_BASE_URL = "https://speech.k8s.tele-agent.site/v1"
+DEFAULT_SPEECH_BASE_URL = "https://speech.k8s.ai-nd.co/v1"
 # What the cluster hosts. English is Kokoro in Speaches at /audio/speech, with the same voice
 # names as the local engine, so the resolved Kokoro voice is sent as-is. Russian is Silero in
 # agent-tools' own tts-server container at /audio/speech-ru (model id `silero-v5-ru`), the same

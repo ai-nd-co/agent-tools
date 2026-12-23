@@ -219,21 +219,112 @@ def test_prepare_rejects_ambiguous_explicit_tailscale_bind(tmp_path: Path) -> No
     assert failure.value.code == "bind_ip_not_current"
 
 
-def test_prepare_rejects_wrong_zcode_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _fake_zcode_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: bytes
+) -> Path:
     zcode = tmp_path / "zcode.cjs"
     zcode.write_text("fixture", encoding="ascii")
     monkeypatch.setattr(bridge.shutil, "which", lambda _name: str(zcode))
     monkeypatch.setattr(
         bridge,
         "_bounded_subprocess",
-        lambda _command, timeout: SimpleNamespace(stdout=b"0.16.6\n", stderr=b"", returncode=0),
+        lambda _command, timeout: SimpleNamespace(stdout=stdout, stderr=b"", returncode=0),
     )
+    return zcode
+
+
+def test_supported_zcode_versions_are_explicit() -> None:
+    # 0.16.5 is Desktop 3.x (relay V1); 0.18.x is Desktop 4.x (relay V2).
+    # 0.18.4 (Desktop 4.2.1) waits for its own live run.
+    assert bridge.SUPPORTED_ZCODE_VERSIONS == frozenset({"0.16.5", "0.18.0"})
+    assert bridge.RELAY_V2_ZCODE_VERSIONS == frozenset({"0.18.0"})
+
+
+@pytest.mark.parametrize("installed", ["0.16.5", "0.18.0"])
+def test_prepare_accepts_verified_zcode_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: str
+) -> None:
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, installed.encode("ascii") + b"\n")
+
+    assert bridge._installed_zcode_version(zcode) == installed
+
+
+@pytest.mark.parametrize("installed", ["0.16.6", "0.16.9", "0.18.1", "0.18.4", "0.19.0"])
+def test_prepare_rejects_unverified_zcode_version_and_names_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed: str
+) -> None:
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, installed.encode("ascii") + b"\n")
 
     with pytest.raises(BridgeError) as failure:
         bridge._installed_zcode_version(zcode)
     assert failure.value.code == "zcode_version_mismatch"
+    assert f"ZCode CLI {installed} " in str(failure.value)
+    assert "verified: 0.16.5, 0.18.0" in str(failure.value)
+
+
+def test_prepare_does_not_echo_an_unrecognized_zcode_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, b"0.16.5 <script>\n")
+
+    with pytest.raises(BridgeError) as failure:
+        bridge._installed_zcode_version(zcode)
+    assert failure.value.code == "zcode_version_mismatch"
+    assert "<script>" not in str(failure.value)
+    assert "ZCode CLI unrecognized " in str(failure.value)
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "returncode"),
+    [(b"0.16.5\n", b"warning\n", 0), (b"0.16.5\n", b"", 1), (b"\xff\n", b"", 1)],
+)
+def test_prepare_reports_an_unclean_version_probe_as_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: bytes,
+    stderr: bytes,
+    returncode: int,
+) -> None:
+    zcode = _fake_zcode_version(tmp_path, monkeypatch, stdout)
+    monkeypatch.setattr(
+        bridge,
+        "_bounded_subprocess",
+        lambda _command, timeout: SimpleNamespace(
+            stdout=stdout, stderr=stderr, returncode=returncode
+        ),
+    )
+
+    with pytest.raises(BridgeError) as failure:
+        bridge._installed_zcode_version(zcode)
+    assert failure.value.code == "zcode_version_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("version", "admitted"), [("0.16.5", True), ("0.18.0", True), ("0.18.1", False)]
+)
+def test_config_load_admits_only_verified_zcode_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, admitted: bool
+) -> None:
+    payload: dict[str, object] = dict.fromkeys(bridge._CONFIG_FIELDS, "x")
+    payload.update(schema=bridge.BRIDGE_SCHEMA, zcodeVersion=version, port=55320)
+    monkeypatch.setattr(
+        bridge, "_read_private", lambda _path, _maximum: json.dumps(payload).encode("ascii")
+    )
+
+    class ReachedBind(Exception):
+        pass
+
+    def reached(_address: str, _port: object) -> None:
+        raise ReachedBind
+
+    monkeypatch.setattr(bridge, "validate_bridge_bind", reached)
+    if admitted:
+        with pytest.raises(ReachedBind):
+            bridge.load_bridge_config(tmp_path)
+    else:
+        with pytest.raises(BridgeError) as failure:
+            bridge.load_bridge_config(tmp_path)
+        assert failure.value.code == "config_invalid"
 
 
 def test_prepare_reports_occupied_port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -927,11 +1018,41 @@ def test_native_history_never_substitutes_a_preamble_for_an_unfinished_answer() 
     {"hasMore": False, "rows": [{"rowId": 1, "turnId": "bad id"}]},
     {"hasMore": False, "rows": [
         {"rowId": 1, "turnId": "turn-one", "kind": "turnHeader", "state": "invented"}]},
+    {"hasMore": False, "rows": [{"rowId": 10**400, "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": -(10**400), "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": float("nan"), "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": float("inf"), "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": [1], "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [{"rowId": {"id": 1}, "turnId": "turn-one"}]},
+    {"hasMore": False, "rows": [
+        {"rowId": 1, "turnId": "turn-one", "kind": "turnHeader", "state": ["running"]}]},
+    {"hasMore": False, "rows": [
+        {"rowId": 1, "turnId": "turn-one", "kind": "turnHeader", "state": {"a": 1}}]},
+    {"hasMore": False, "rows": [
+        {"rowId": 1, "turnId": "turn-one", "kind": "assistantText",
+         "state": ["complete"], "text": "answer"}]},
+    {"hasMore": False, "rows": [
+        {"rowId": 1, "turnId": "turn-one", "kind": "assistantText",
+         "state": "complete", "text": ["answer"]}]},
 ])
 def test_native_history_rejects_invalid_proof(page: object) -> None:
     with pytest.raises(BridgeError) as failure:
         bridge._native_turn_history("session-one", page)
     assert failure.value.code == "history_schema_invalid"
+
+
+def test_native_history_keeps_large_finite_integer_and_float_row_ids() -> None:
+    result = bridge._native_turn_history("session-one", {"hasMore": False, "rows": [
+        {"rowId": 10**300, "turnId": "turn-one", "kind": "turnHeader",
+         "state": "completedSuccess"},
+        {"rowId": 10**300 + 1, "turnId": "turn-one", "kind": "assistantText",
+         "state": "complete", "text": "first"},
+        {"rowId": 1.5e300, "turnId": "turn-one", "kind": "assistantText",
+         "state": "complete", "text": "latest"},
+    ]}, {"turn-one": "runtime-turn-one"})
+    assert result["turns"] == [
+        {"turnId": "runtime-turn-one", "status": "completed", "finalText": "latest"}
+    ]
 
 
 def test_native_history_marks_bounded_or_paged_results_incomplete() -> None:
@@ -1026,7 +1147,10 @@ def test_opted_in_create_keeps_the_selected_location_for_later_reads_and_stop(
     controller.relay_generation = 1
 
     class Rpc:
-        def call(self, channel: str, method: str, argument: object, timeout: float) -> object:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
             assert (channel, method) == ("zcode-task", "createTask")
             assert argument["workspacePath"] == str(other.resolve())
             assert argument["v4Create"] is True
@@ -1062,7 +1186,10 @@ def test_opted_in_catalog_includes_pinned_local_tasks_without_losing_locations(
     methods = []
 
     class Rpc:
-        def call(self, channel: str, method: str, argument: object, timeout: float) -> object:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
             methods.append(method)
             assert argument == {}
             assert 0 < timeout <= 1
@@ -1077,6 +1204,299 @@ def test_opted_in_catalog_includes_pinned_local_tasks_without_losing_locations(
     ] == str(tmp_path / "other")
 
 
+def test_saved_task_unknown_to_a_fresh_bridge_is_rediscovered_before_scope_check(
+    tmp_path: Path,
+) -> None:
+    # A phone reconnecting after a bridge restart names a task this process never listed.
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(config.workspace)}
+    controller.relay_generation = 1
+    saved = {"taskId": "saved", "workspacePath": str(tmp_path)}
+    calls = []
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            calls.append((method, dict(argument) if isinstance(argument, dict) else argument))
+            if method in ("listTasks", "listPinnedTasks"):
+                return [saved]
+            if method == "getTaskSnapshot":
+                return {"taskId": "saved", "status": "idle"}
+            if method == "conversationRowsRangeV4":
+                return {"rows": [], "hasMore": False}
+            raise AssertionError(method)
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    result = controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "saved"}, 2)
+    assert result["taskId"] == "saved"
+    assert [method for method, _ in calls[:3]] == [
+        "listTasks", "listPinnedTasks", "getTaskSnapshot",
+    ]
+    assert calls[2][1]["workspacePath"] == str(tmp_path)
+
+    # A genuinely foreign identity is still rejected after exactly one refresh.
+    calls.clear()
+    with pytest.raises(BridgeError) as failure:
+        controller.call(1, "zcode-task", "closeTask", {"taskId": "foreign"}, 2)
+    assert failure.value.code == "task_scope_mismatch"
+    assert [method for method, _ in calls] == ["listTasks", "listPinnedTasks"]
+
+    # Known identities never trigger a refresh.
+    calls.clear()
+    controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "saved"}, 2)
+    assert [method for method, _ in calls] == ["getTaskSnapshot", "conversationRowsRangeV4"]
+
+
+def test_saved_subscription_unknown_to_a_fresh_bridge_is_rediscovered_before_scope_check(
+    tmp_path: Path,
+) -> None:
+    # A saved-conversation reconcile subscribes before any call; listen must rediscover too.
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    saved = {"sessionId": "saved-sess", "taskId": "saved-sess", "workspacePath": str(tmp_path)}
+    listened: list[tuple[str, str, object]] = []
+    calls: list[str] = []
+
+    class Sub:
+        def dispose(self) -> None:
+            return None
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            calls.append(method)
+            return [saved] if method in ("listTasks", "listPinnedTasks") else []
+
+        def listen(self, channel: str, event: str, argument: object, handler: object) -> object:
+            listened.append((channel, event, argument))
+            return Sub()
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    sub = controller.listen(
+        1, "zcode-agent", "onDynamicSessionEvent",
+        {"sessionId": "saved-sess", "deliveryKind": "web-remote-replayable",
+         "includeSnapshot": True},
+        lambda _e: None,
+    )
+    assert sub is not None
+    assert calls == ["listTasks", "listPinnedTasks"]
+    assert listened and listened[0][1] == "onDynamicSessionEvent"
+
+    # A genuinely foreign subscription id is still refused after exactly one refresh.
+    calls.clear()
+    with pytest.raises(BridgeError) as failure:
+        controller.listen(
+            1, "zcode-agent", "onDynamicSessionEvent",
+            {"sessionId": "foreign", "deliveryKind": "web-remote-replayable",
+             "includeSnapshot": True},
+            lambda _e: None,
+        )
+    assert failure.value.code == "session_scope_mismatch"
+    assert calls == ["listTasks", "listPinnedTasks"]
+
+
+def test_malformed_target_id_is_rejected_not_crashed(tmp_path: Path) -> None:
+    # A non-string id is unhashable; the discovery predicate must not test membership on it
+    # (that raised TypeError and dropped the client). It must fall through to the scope check.
+    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    calls: list[str] = []
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            calls.append(method)
+            return []
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    with pytest.raises(BridgeError) as failure:
+        controller.call(1, "zcode-task", "closeTask", {"taskId": []}, 2)
+    assert failure.value.code == "task_scope_mismatch"
+    assert calls == []  # a malformed id triggers no catalog refresh
+
+
+def test_malformed_v4_command_type_is_rejected_not_crashed(tmp_path: Path) -> None:
+    # A non-string V4 command type is unhashable; membership-testing it must not raise TypeError
+    # and drop the client. It is rejected as a structured error.
+    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    controller._client_id = "bridge-owned-client"
+    controller._known_session_ids.add("owned-session")
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            raise AssertionError("no RPC expected for a rejected command")
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    with pytest.raises(BridgeError) as failure:
+        controller._scope_argument(
+            "zcode-agent", "sendConversationCommandV4",
+            {"envelope": {"sessionId": "owned-session", "type": [], "payload": {}}},
+        )
+    assert failure.value.code == "conversation_command_not_allowed"
+
+
+def test_cold_discovery_finds_a_task_in_a_permitted_alternate_workspace(tmp_path: Path) -> None:
+    # Workspace-selection mode, prepared workspace A, saved task in permitted local workspace B.
+    # Discovery must warm the GLOBAL catalog (not scope listTasks to A), so B's task is found.
+    other = tmp_path / "other"
+    other.mkdir()
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    saved_b = {"taskId": "saved-b", "workspacePath": str(other)}
+    calls: list[tuple[str, object]] = []
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            calls.append((method, dict(argument) if isinstance(argument, dict) else argument))
+            if method in ("listTasks", "listPinnedTasks"):
+                return [saved_b]
+            if method == "getTaskSnapshot":
+                return {"taskId": "saved-b", "status": "idle"}
+            if method == "conversationRowsRangeV4":
+                return {"rows": [], "hasMore": False}
+            raise AssertionError(method)
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    result = controller.call(
+        1, "zcode-task", "getTaskSnapshot", {"taskId": "saved-b", "workspacePath": str(other)}, 5
+    )
+    assert result["taskId"] == "saved-b"
+    # Discovery used the unrestricted (empty) catalog, then the real request scoped to B.
+    assert calls[0][0] == "listTasks" and calls[0][1] == {}
+    assert any(m == "getTaskSnapshot" and a.get("workspacePath") == str(other) for m, a in calls)
+
+
+def test_discovery_marks_its_catalog_reads_read_only(tmp_path: Path) -> None:
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    flags: list[tuple[str, bool]] = []
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            flags.append((method, read_only))
+            if method in ("listTasks", "listPinnedTasks"):
+                return []
+            raise AssertionError(method)
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    with pytest.raises(BridgeError) as failure:
+        controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "unknown"}, 5)
+    assert failure.value.code == "task_scope_mismatch"
+    assert flags == [("listTasks", True), ("listPinnedTasks", True)]
+    # A list load the phone asks for is an ordinary call.
+    controller.call(1, "zcode-task", "listTasks", {}, 5)
+    assert flags[-2:] == [("listTasks", False), ("listPinnedTasks", False)]
+
+
+@pytest.mark.parametrize(
+    "pinned_failure",
+    [
+        relay.ZCodeRelayError("channel_read_timeout"),
+        relay.ZCodeRelayError("relay_operation_timeout"),
+        relay.ZCodeRelayError("remote_error"),
+        BridgeError("catalog_scope_conflict", "conflict", "resolve"),
+    ],
+)
+def test_incomplete_discovery_forgets_targets_desktop_may_have_rerouted(
+    tmp_path: Path, pinned_failure: Exception
+) -> None:
+    # listTasks succeeds (Desktop now routes "known" to B), listPinnedTasks times out, so the
+    # bridge never recorded B. It must not keep authorizing "known" under its old binding.
+    other = tmp_path / "other"
+    other.mkdir()
+    config = replace(_config(tmp_path, _free_port()), allow_workspace_selection=True)
+    controller = bridge._BridgeRelayController(config)
+    controller.workspace = {"workspacePath": str(tmp_path.resolve())}
+    controller.relay_generation = 1
+    controller._known_task_ids.add("known")
+    controller._known_session_ids.add("known")
+    controller._task_workspaces["known"] = {
+        "workspacePath": str(tmp_path.resolve()), "workspaceIdentity": None
+    }
+    pinned_times_out = True
+    methods: list[str] = []
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            methods.append(method)
+            if method == "listTasks":
+                return [{"taskId": "known", "workspacePath": str(other)}]
+            if method == "listPinnedTasks":
+                if pinned_times_out:
+                    raise pinned_failure
+                return []
+            if method == "sendPrompt":
+                return {"accepted": True}
+            raise AssertionError(method)
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    with pytest.raises(BridgeError):
+        controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "unknown"}, 5)
+    assert not controller._known_task_ids and not controller._task_workspaces
+    assert not controller._known_session_ids
+    assert controller._fatal is None
+    # The next id-only prompt must re-establish "known" from a complete catalog first.
+    pinned_times_out = False
+    methods.clear()
+    controller.call(1, "zcode-task", "sendPrompt", {"taskId": "known", "content": "hi"}, 5)
+    assert methods == ["listTasks", "listPinnedTasks", "sendPrompt"]
+    assert controller._task_workspaces["known"]["workspacePath"] == str(other)
+
+
+def test_discovery_timeout_is_not_fatal_to_the_bridge(tmp_path: Path) -> None:
+    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
+    controller.workspace = {"workspacePath": str(tmp_path)}
+    controller.relay_generation = 1
+    timeouts: list[float] = []
+
+    class Rpc:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
+            assert method == "listTasks" and read_only
+            timeouts.append(timeout)
+            raise relay.ZCodeRelayError("channel_read_timeout")
+
+    controller.rpc = Rpc()  # type: ignore[assignment]
+    for budget in (30, 8):
+        with pytest.raises(BridgeError) as failure:
+            controller.call(1, "zcode-task", "getTaskSnapshot", {"taskId": "saved"}, budget)
+        assert failure.value.code == "task_scope_mismatch"
+        assert controller._fatal is None
+    # Discovery waits at most half the client budget and never more than 10 s.
+    assert len(timeouts) == 2
+    assert 9.0 < timeouts[0] <= 10.0 and 3.0 < timeouts[1] <= 4.0
+
+
 def test_conflicting_global_task_locations_fail_before_authorizing_any_target(
     tmp_path: Path,
 ) -> None:
@@ -1086,7 +1506,10 @@ def test_conflicting_global_task_locations_fail_before_authorizing_any_target(
     controller.relay_generation = 1
 
     class Rpc:
-        def call(self, channel: str, method: str, argument: object, timeout: float) -> object:
+        def call(
+            self, channel: str, method: str, argument: object, timeout: float,
+            read_only: bool = False,
+        ) -> object:
             path = tmp_path if method == "listTasks" else tmp_path / "other"
             return [{"taskId": "duplicate", "workspacePath": str(path)}]
 
@@ -1145,39 +1568,12 @@ def test_relay_controller_rejects_calls_while_reconnecting(tmp_path: Path) -> No
     assert failure.value.code == "relay_reconnecting"
 
 
-def test_relay_controller_fails_closed_after_rebind_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
-
-    class FailedTerminal:
-        failure = bridge.ZCodeRelayError("websocket_closed")
-
-        @staticmethod
-        def wait_failed(_timeout: float) -> bool:
-            return True
-
-    controller.terminal = FailedTerminal()  # type: ignore[assignment]
-    monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
-
-    def failed_connect(*, reconnect: bool) -> None:
-        assert reconnect
-        controller._rebind_committed = True
-        raise bridge.ZCodeRelayError("channel_initialize_timeout")
-
-    monkeypatch.setattr(controller, "_connect", failed_connect)
-
-    controller.monitor(0.01)
-
-    assert controller.fatal is not None
-    assert controller.fatal.code == "relay_reconnect_commit_failed"
-
-
 @pytest.mark.parametrize("failure_code", [
     "websocket_io_error", "websocket_upgrade_retryable_408",
     "websocket_upgrade_retryable_429", "websocket_upgrade_retryable_500",
     "websocket_upgrade_retryable_502", "websocket_upgrade_retryable_503",
-    "websocket_upgrade_retryable_504",
+    "websocket_upgrade_retryable_504", "relay_desktop_offline", "relay_token_retryable_503",
+    "relay_heartbeat_timeout", "websocket_peer_closed", "relay_connect_timeout",
 ])
 def test_relay_network_outage_keeps_server_recoverable_without_replaying_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_code: str
@@ -1194,31 +1590,69 @@ def test_relay_network_outage_keeps_server_recoverable_without_replaying_calls(
     controller.terminal = FailedTerminal()  # type: ignore[assignment]
     now = [0.0]
     attempts = []
-    monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
+    sleeps: list[float] = []
+    monkeypatch.setattr(bridge.time, "sleep", sleeps.append)
     monkeypatch.setattr(bridge.time, "monotonic", lambda: now[0])
 
-    def connect(*, reconnect: bool) -> None:
+    def connect(*, reconnect: bool, timeout_seconds: float) -> None:
         assert reconnect
-        attempts.append(1)
-        if len(attempts) <= bridge.MAX_RECONNECTS:
+        assert timeout_seconds == bridge.RECONNECT_TIMEOUT_SECONDS
+        attempts.append(now[0])
+        if len(attempts) <= 3:
             raise bridge.RelayClosedError(failure_code)
         controller.last_code = "ready"
 
     monkeypatch.setattr(controller, "_connect", connect)
+    # One attempt per monitor call, so a stop request is seen between attempts.
     controller.monitor(0)
+    assert attempts == [0.0]
     assert controller.fatal is None
     assert controller.last_code == "reconnecting"
     with pytest.raises(BridgeError) as error:
         controller.call(1, "zcode-task", "listTasks", {}, 1)
     assert error.value.code == "relay_reconnecting"
-    now[0] = 59
-    controller.monitor(0)
-    assert len(attempts) == bridge.MAX_RECONNECTS
-    now[0] = 61
-    controller.monitor(0)
-    assert len(attempts) == bridge.MAX_RECONNECTS + 1
+    # During the backoff monitor waits instead of spinning, and does not reconnect.
+    now[0] = 1.0
+    controller.monitor(0.25)
+    assert attempts == [0.0] and sleeps[-1] == 0.25
+    for moment in (2.0, 6.0, 14.0):
+        now[0] = moment
+        controller.monitor(0)
+    assert attempts == [0.0, 2.0, 6.0, 14.0]
     assert controller.fatal is None
     assert controller.last_code == "ready"
+    assert not controller._reconnecting
+    assert controller.reconnect_count == 0
+
+
+def test_relay_reconnect_backoff_is_capped_at_a_minute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = bridge._BridgeRelayController(_config(tmp_path, _free_port()))
+
+    class FailedTerminal:
+        failure = bridge.ZCodeRelayError("websocket_closed")
+
+        @staticmethod
+        def wait_failed(_timeout: float) -> bool:
+            return True
+
+    controller.terminal = FailedTerminal()  # type: ignore[assignment]
+    now = [0.0]
+    monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: now[0])
+
+    def connect(*, reconnect: bool, timeout_seconds: float) -> None:
+        raise bridge.RelayClosedError("relay_desktop_offline")
+
+    monkeypatch.setattr(controller, "_connect", connect)
+    delays = []
+    for _ in range(8):
+        controller.monitor(0)
+        delays.append(controller._next_reconnect_at - now[0])
+        now[0] = controller._next_reconnect_at
+    assert delays == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
+    assert controller.fatal is None
 
 
 @pytest.mark.parametrize("failure_code", [
@@ -1240,7 +1674,7 @@ def test_relay_auth_failure_is_not_treated_as_a_network_outage(
 
     controller.terminal = FailedTerminal()  # type: ignore[assignment]
     monkeypatch.setattr(bridge.time, "sleep", lambda _delay: None)
-    def connect(*, reconnect: bool) -> None:
+    def connect(*, reconnect: bool, timeout_seconds: float) -> None:
         raise bridge.ZCodeRelayError(failure_code)
     monkeypatch.setattr(controller, "_connect", connect)
     controller.monitor(0)

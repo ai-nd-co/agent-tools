@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory=$true)][string]$OwnerSid
 )
 $ErrorActionPreference='Stop'
+$env:PSModulePath=Join-Path ([Environment]::GetFolderPath('Windows')) 'System32\WindowsPowerShell\v1.0\Modules'
 function Sid([string]$value) {
     try {return [Security.Principal.SecurityIdentifier]::new($value).Value}
     catch {return [Security.Principal.NTAccount]::new($value).Translate([Security.Principal.SecurityIdentifier]).Value}

@@ -97,14 +97,14 @@ def _cancel_stream_io(stream: Any) -> str | None:
 
     try:
         file_descriptor = stream.fileno()
-        raw_handle = msvcrt.get_osfhandle(file_descriptor)
+        raw_handle = msvcrt.get_osfhandle(file_descriptor)  # type: ignore[attr-defined,unused-ignore]
     except (OSError, ValueError, io.UnsupportedOperation) as exc:
         return type(exc).__name__
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
     kernel32.CancelIoEx.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
     kernel32.CancelIoEx.restype = wintypes.BOOL
     if kernel32.CancelIoEx(wintypes.HANDLE(raw_handle), None):
         return None
-    error = ctypes.get_last_error()
+    error = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
     return None if error in {0, 6, 1168} else f"CancelIoEx:{error}"

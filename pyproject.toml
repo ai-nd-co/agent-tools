@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-nd-co-agent-tools"
-version = "0.7.6"
+version = "0.9.2"
 description = "Codex/Claude-backed text transformation and Kokoro TTS command-line tools."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,6 +29,7 @@ dependencies = [
   "numpy>=1.26.0",
   "qrcode>=8.0",
   "pywin32>=311; sys_platform == 'win32'",
+  "tzdata>=2025.2; sys_platform == 'win32'",
 ]
 
 [project.urls]
@@ -85,8 +86,11 @@ include = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "-q"
+addopts = "-q -m 'not desktop'"
 testpaths = ["tests"]
+markers = [
+  "desktop: needs an interactive owner desktop (UI Automation); deselected by default, run with -m desktop",
+]
 
 [tool.ruff]
 line-length = 100
@@ -103,6 +107,10 @@ warn_return_any = true
 strict_equality = true
 pretty = true
 packages = ["agent_tools"]
+
+[[tool.mypy.overrides]]
+module = ["misaki", "misaki.*", "winrt", "winrt.*"]
+ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["kokoro"]

@@ -165,7 +165,7 @@ def load_win32_modules() -> Win32Modules:
 
 def _windll(name: str) -> Any:
     _require_windows()
-    return ctypes.WinDLL(name, use_last_error=True)
+    return ctypes.WinDLL(name, use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
 
 
 def _filetime_value(value: FileTime) -> int:
@@ -685,7 +685,7 @@ class Win32Backend:
                 desktop_access
                 and lock_state == "unlocked"
                 and bool(desktop_name)
-                and desktop_name.casefold() == "default"
+                and (desktop_name or "").casefold() == "default"
             ),
             desktop_name=desktop_name,
             elevated=elevated,
@@ -695,7 +695,7 @@ class Win32Backend:
     def system_info(self) -> dict[str, Any]:
         _require_windows()
         kernel32 = _windll("kernel32")
-        version = sys.getwindowsversion()
+        version = sys.getwindowsversion()  # type: ignore[attr-defined,unused-ignore]
         kernel32.GetTickCount64.restype = ctypes.c_ulonglong
         return available_section(
             windows={

@@ -1,3 +1,9 @@
+## [0.10.0](https://github.com/ai-nd-co/agent-tools/compare/py-v0.9.2...py-v0.10.0) (2026-12-25)
+
+### Features
+
+* **speaches-stt:** mark speech Whisper could not read; give up on a switched-off LLM in 1 s ([#32](https://github.com/ai-nd-co/agent-tools/issues/32)) ([b1d73e9](https://github.com/ai-nd-co/agent-tools/commit/b1d73e955ad3076f882e0662a52e04bb00063d8d))
+
 ## [0.9.2](https://github.com/ai-nd-co/agent-tools/compare/py-v0.9.1...py-v0.9.2) (2026-12-21)
 
 ### Bug Fixes

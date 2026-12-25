@@ -58,7 +58,9 @@ def info(duration: float, top: float | None) -> NS:
 
 
 def run(texts: list[str], duration: float, top: float | None) -> list[str]:
-    return [s.text for s in nospeech.drop_invented(iter([seg(t) for t in texts]), info(duration, top))]
+    return [
+        s.text for s in nospeech.drop_invented(iter([seg(t) for t in texts]), info(duration, top))
+    ]
 
 
 class Invented(unittest.TestCase):

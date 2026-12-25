@@ -16,6 +16,7 @@ sys.path.insert(0, "/opt/gs-speech")
 
 import httpx  # noqa: E402
 from gs_speech import punct  # noqa: E402
+from gs_speech.unclear import MARK_EN, MARK_RU  # noqa: E402
 
 PATH = "/v1/audio/transcriptions"
 
@@ -466,6 +467,36 @@ class Hardening(unittest.TestCase):
         self.assertEqual(asyncio.run(complete_with(ok)("hello", 10, 5)), "Hello.")
         with self.assertRaises(ValueError):
             asyncio.run(complete_with(big)("hello", 10, 5))
+
+    def test_an_llm_that_is_switched_off_is_given_up_on_quickly(self) -> None:
+        seen = []
+
+        def handler(request):  # noqa: ANN001, ANN202
+            seen.append(request.extensions["timeout"])
+            raise httpx.ConnectTimeout("no endpoint", request=request)
+
+        t = httpx.MockTransport(handler)
+        complete = punct.make_complete("http://llm/v1/chat/completions", "m", transport=t)
+        with self.assertRaises(httpx.ConnectTimeout):
+            asyncio.run(complete("hello", 10, 15))
+        self.assertEqual(seen[0]["connect"], punct.CONNECT_TIMEOUT_S)
+        self.assertEqual(seen[0]["read"], 15)
+        # The caller still gets Whisper's own text.
+        app = punct.Punctuate(whisper_app(verbose(BARE)), complete)
+        state, _ = asyncio.run(app._punctuate_or_raise(json.dumps(verbose(BARE)).encode()))
+        self.assertEqual(state, "error")
+
+    def test_a_transcript_with_an_unclear_mark_never_reaches_the_llm(self) -> None:
+        async def never(*_: object) -> str:
+            raise AssertionError("asked the LLM")
+
+        app = punct.Punctuate(whisper_app(verbose(BARE)), never, correct=never)
+        for mark in (MARK_RU, MARK_EN):
+            body = json.dumps(verbose(f"{BARE} {mark}")).encode()
+            for context in (None, "earlier words"):
+                self.assertEqual(
+                    asyncio.run(app._punctuate_or_raise(body, context)), ("skipped", body)
+                )
 
     def test_disconnect_cancels_the_pass_and_sends_nothing(self) -> None:
         started, cancelled = asyncio.Event(), []

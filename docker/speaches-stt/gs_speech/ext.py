@@ -43,6 +43,8 @@ may be another team's service. So:
   one English phone cut of 134 came out as Latvian (lv 0.32, en 0.26, lt 0.21; float16 picked
   English) and every word of it was lost. A request that names a language is never changed, and
   the language-ID listener always reports the unrestricted probabilities.
+- GS_STT_MARK_INVENTED (on): subtitle credits and sign-offs that Whisper invents for speech it
+  cannot read become "[речь не разобрана]" (unclear.py). 0 turns it off.
 
 Nothing here edits a Speaches file. Patch 433 rewrites whisper.py at start and refuses to run if
 the file's hash changed, so these wrap the classes' methods after that has happened.
@@ -843,6 +845,14 @@ def install(env: Mapping[str, str] | None = None) -> State:
             BatchedInferencePipeline.generate_segment_batched
         )
 
+    mark_invented = parse_bool(env.get("GS_STT_MARK_INVENTED"), default=True)
+    if mark_invented:
+        from faster_whisper import BatchedInferencePipeline
+
+        from gs_speech.unclear import without_invented
+
+        BatchedInferencePipeline.transcribe = without_invented(BatchedInferencePipeline.transcribe)
+
     m = WhisperModelManager
     if langs is not None:
         from faster_whisper import WhisperModel
@@ -885,11 +895,12 @@ def install(env: Mapping[str, str] | None = None) -> State:
     setattr(WhisperModelManager, _INSTALLED_MARK, True)
     STATE = State(permits, limits, allow, langs, fallback=fallback)
     logger.info(
-        "gs_speech: whisper permits %d; batch size %s; fallback %s; limits %s; model allowlist %s;"
-        " transcription languages %s",
+        "gs_speech: whisper permits %d; batch size %s; fallback %s; mark invented %s; limits %s;"
+        " model allowlist %s; transcription languages %s",
         permits,
         batch_size or "default",
         "on" if fallback else "off",
+        "on" if mark_invented else "off",
         limits,
         "off" if allow is None else sorted(allow),
         "any" if langs is None else sorted(langs),

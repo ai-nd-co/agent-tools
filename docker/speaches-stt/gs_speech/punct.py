@@ -17,6 +17,7 @@ token's two ends. Anything inside a token must be identical, so `we'll`/`well`, 
 `re-sign`/`resign` are refused. Then `text`, each segment's `text` and, when they line up one to
 one, the `words` entries take the punctuated tokens; the top-level `text` also takes the model's
 paragraph breaks (a blank line between paragraphs). Timestamps and every other field are unchanged.
+A transcript with an unclear mark (unclear.py) is never sent to the model.
 Otherwise, and on any error, timeout or busy model, the original answer is sent. The header
 `X-GS-Punctuated` says what happened: applied, unchanged, rejected, skipped, busy, timeout or error.
 The log line has counts and timings only, never text.
@@ -76,6 +77,8 @@ import re
 import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
+
+from gs_speech.unclear import has_mark
 
 logger = logging.getLogger("gs_speech.punct")
 
@@ -622,6 +625,10 @@ def is_correction(
     return not reason, dropped, added, reason
 
 
+# local-llm is switched off for hours at a time (GPU0 trainings). Its Service then has no endpoint
+# and a connection hangs instead of being refused, so without this every note waited the whole
+# timeout.
+CONNECT_TIMEOUT_S = 1.0
 MAX_LLM_BYTES = 1024 * 1024  # an answer of max_tokens is far smaller; anything bigger is refused
 
 
@@ -641,8 +648,9 @@ def make_complete(url: str, model: str, transport=None, system: str = SYSTEM) ->
         }
         data = bytearray()
         headers = {"accept-encoding": "identity"}  # raw bytes only: nothing to inflate in memory
+        limit = httpx.Timeout(timeout, connect=min(timeout, CONNECT_TIMEOUT_S))
         async with httpx.AsyncClient(transport=transport) as client:
-            async with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as r:
+            async with client.stream("POST", url, json=body, headers=headers, timeout=limit) as r:
                 r.raise_for_status()
                 if r.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ValueError("LLM answer is compressed")
@@ -899,6 +907,8 @@ class Punctuate:
             return "skipped", body
         if not isinstance(text, str):
             return "skipped", body
+        if has_mark(text):
+            return "skipped", body  # the model would fill the gap from the context (unclear.py)
         tokens = text.split()
         wanted = longest_unpunctuated(tokens) >= self.min_run or (
             self.paragraph_min_words > 0 and len(tokens) >= self.paragraph_min_words

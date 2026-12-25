@@ -621,6 +621,7 @@ class InstallTest(unittest.TestCase):
 
         orig_detect = WhisperModel.detect_language
         orig_batched = BatchedInferencePipeline.generate_segment_batched
+        orig_transcribe = BatchedInferencePipeline.transcribe
         state = ext.install(
             {
                 "GS_WHISPER_PERMITS": "1",
@@ -636,6 +637,7 @@ class InstallTest(unittest.TestCase):
         )
         self.assertIs(WhisperModel.detect_language.__wrapped__, orig_detect)
         self.assertIs(BatchedInferencePipeline.generate_segment_batched.__wrapped__, orig_batched)
+        self.assertIs(BatchedInferencePipeline.transcribe.__wrapped__, orig_transcribe)
 
         class Dummy(BaseModelManager):
             def _load_fn(self, model_id: str) -> str:

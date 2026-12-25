@@ -622,6 +622,9 @@ def is_correction(
     return not reason, dropped, added, reason
 
 
+# local-llm is switched off for hours at a time (GPU0 trainings). Its Service then has no endpoint and
+# a connection hangs instead of being refused, so without this every note waited the whole timeout.
+CONNECT_TIMEOUT_S = 1.0
 MAX_LLM_BYTES = 1024 * 1024  # an answer of max_tokens is far smaller; anything bigger is refused
 
 
@@ -641,8 +644,9 @@ def make_complete(url: str, model: str, transport=None, system: str = SYSTEM) ->
         }
         data = bytearray()
         headers = {"accept-encoding": "identity"}  # raw bytes only: nothing to inflate in memory
+        limit = httpx.Timeout(timeout, connect=min(timeout, CONNECT_TIMEOUT_S))
         async with httpx.AsyncClient(transport=transport) as client:
-            async with client.stream("POST", url, json=body, headers=headers, timeout=timeout) as r:
+            async with client.stream("POST", url, json=body, headers=headers, timeout=limit) as r:
                 r.raise_for_status()
                 if r.headers.get("content-encoding", "identity").lower() != "identity":
                     raise ValueError("LLM answer is compressed")

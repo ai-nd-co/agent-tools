@@ -467,6 +467,24 @@ class Hardening(unittest.TestCase):
         with self.assertRaises(ValueError):
             asyncio.run(complete_with(big)("hello", 10, 5))
 
+    def test_an_llm_that_is_switched_off_is_given_up_on_quickly(self) -> None:
+        seen = []
+
+        def handler(request):  # noqa: ANN001, ANN202
+            seen.append(request.extensions["timeout"])
+            raise httpx.ConnectTimeout("no endpoint", request=request)
+
+        t = httpx.MockTransport(handler)
+        complete = punct.make_complete("http://llm/v1/chat/completions", "m", transport=t)
+        with self.assertRaises(httpx.ConnectTimeout):
+            asyncio.run(complete("hello", 10, 15))
+        self.assertEqual(seen[0]["connect"], punct.CONNECT_TIMEOUT_S)
+        self.assertEqual(seen[0]["read"], 15)
+        # The caller still gets Whisper's own text.
+        app = punct.Punctuate(whisper_app(verbose(BARE)), complete)
+        state, _ = asyncio.run(app._punctuate_or_raise(json.dumps(verbose(BARE)).encode()))
+        self.assertEqual(state, "error")
+
     def test_disconnect_cancels_the_pass_and_sends_nothing(self) -> None:
         started, cancelled = asyncio.Event(), []
 

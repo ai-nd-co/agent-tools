@@ -43,6 +43,8 @@ may be another team's service. So:
   one English phone cut of 134 came out as Latvian (lv 0.32, en 0.26, lt 0.21; float16 picked
   English) and every word of it was lost. A request that names a language is never changed, and
   the language-ID listener always reports the unrestricted probabilities.
+- GS_STT_MARK_INVENTED (on): subtitle credits and sign-offs that Whisper invents for speech it
+  cannot read become "[речь не разобрана]" (unclear.py). 0 turns it off.
 
 Nothing here edits a Speaches file. Patch 433 rewrites whisper.py at start and refuses to run if
 the file's hash changed, so these wrap the classes' methods after that has happened.

@@ -15,7 +15,10 @@ CREDITS = [
     "Субтитры делал DimaTorzok",
     " Субтитры сделал DimaTorzok.",
     "Субтитры создавал DimaTorzok",
+    "Субтитры добавил DimaTorzok",
     "Субтитры подогнал «Симон»",
+    "Спасибо за субтитры Алексею Дубровскому!",
+    "С вами был Игорь Негода.",
     "Редактор субтитров А.Семкин Корректор А.Егорова",
     "Субтитры сделаны сообществом Amara.org",
     "Subtitles by the Amara.org community",
@@ -24,28 +27,35 @@ CREDITS = [
 SIGN_OFFS = [
     "Продолжение следует...",
     "Спасибо за просмотр!",
-    "Всем спасибо за внимание.",
     "Подписывайтесь на канал!",
     "Субтитры",
-    "При поддержке Президентских грантов",
-    "Thank you.",
+    "При поддержке",
     "Thanks for watching!",
-    "you",
 ]
 SPEECH = [
     "Субтитры делал DimaTorzok, вот что он мне опять написал, убери это.",
     "Нужно поставить флаг, который отсеивает субтитры.",
     "Субтитры сделай на русском",
-    "Сделай субтитры для видео",
-    "Субтитры делать не надо",
+    "Субтитры сделал я.",
+    "Субтитры сделал Хуршид.",
+    "Субтитры сделал Claude.",
+    "Субтитры делал не я",
+    "Субтитры сделаны для слабослышащих.",
+    "Редактор субтитров не работает.",
+    "Редактор субтитров я проверю завтра.",
+    "Корректор нужен.",
+    "Корректор фар не работает.",
     "Да.",
     "Спасибо.",
-    "Спасибо за помощь",
+    "Спасибо за внимание.",
     "Продолжение следует завтра",
-    "При поддержке Хуршида мы это сделали, и теперь надо проверить остальное ещё раз.",
-    "Thank you for the report",
+    "При поддержке Хуршида мы это сделали.",
+    "Thank you.",
+    "Thanks.",
+    "Bye.",
+    "you",
+    "Subtitles by ESA are wrong.",
     "Subtitles by tomorrow, please",
-    "Yes, do it.",
 ]
 
 
@@ -108,8 +118,8 @@ class Invented(unittest.TestCase):
         self.assertEqual(run(["Проверь отчёт.", CREDITS[0]], 40.0, 0.98), ["Проверь отчёт.", RU])
 
     def test_a_confident_other_language_is_not_noise(self) -> None:
-        # Uzbek: low for en and ru, high for "uz"/"tr".
-        self.assertEqual(run(["you"], 2.0, 0.7), ["you"])
+        # The top probability counts, whichever language has it, not only en and ru.
+        self.assertEqual(run([SIGN_OFFS[0]], 2.0, 0.7), [SIGN_OFFS[0]])
 
     def test_a_long_clip_stays_lazy(self) -> None:
         pulled = []
@@ -144,11 +154,64 @@ class Invented(unittest.TestCase):
         self.assertEqual(run([CREDITS[0]], 2.8, 0.2), [RU])
         self.assertEqual(run(["Transcription by CastingWords"], 2.8, 0.2), [EN])
 
-    def test_words_match_the_marked_text_and_stay_in_the_segment(self) -> None:
-        s = seg(CREDITS[0], start=1.0, end=4.0, words=[Word(1.0, 2.0, " Субтитры")])
-        (got,) = unclear.mark_invented(iter([s]), info(5.0, 0.2))
+    def test_a_credit_sentence_inside_a_segment_is_marked(self) -> None:
+        for credit in (
+            "Субтитры создавал DimaTorzok.",
+            "Редактор субтитров А. Семкин Корректор А. Егорова.",
+        ):
+            with self.subTest(credit=credit):
+                got = run([f" Проверь отчёт. {credit} И ответь ему."], 98.0, 0.98)
+                self.assertEqual(got, [f" Проверь отчёт. {unclear.MARK_RU} И ответь ему."])
+        got = run(["Посмотри. Субтитры сделал DimaTorzok"], 30.0, 0.98)
+        self.assertEqual(got, [f" Посмотри. {unclear.MARK_RU}"])
+
+    def test_untouched_segments_are_the_same_objects(self) -> None:
+        s = seg("  Два  пробела. Обычный текст.")
+        self.assertIs(next(unclear.mark_invented(iter([s]), info(40.0, 0.98))), s)
+
+    def test_words_match_the_marked_text_and_keep_the_time(self) -> None:
+        tokens = ["Да.", "Субтитры", "делал", "DimaTorzok.", "Нет."]
+        words = [Word(float(i), i + 1.0, f" {t}") for i, t in enumerate(tokens)]
+        s = seg(" " + " ".join(tokens), end=5.0, words=words)
+        (got,) = unclear.mark_invented(iter([s]), info(5.0, 0.9))
         self.assertEqual("".join(w.word for w in got.words), got.text)
-        self.assertEqual((got.words[0].start, got.words[-1].end), (1.0, 4.0))
+        self.assertEqual((got.words[0], got.words[-1]), (words[0], words[-1]))
+        self.assertEqual((got.words[1].start, got.words[-2].end), (1.0, 4.0))
+
+    def test_words_that_do_not_line_up_are_left_out(self) -> None:
+        s = seg(CREDITS[0], words=[Word(0.0, 1.0, " Субтитры")])
+        (got,) = unclear.mark_invented(iter([s]), info(5.0, 0.9))
+        self.assertEqual(got.words, [])
+
+    def test_a_sign_off_over_several_segments_becomes_one_mark(self) -> None:
+        parts = [seg("Спасибо", end=1.0), seg("за просмотр!", start=1.0, end=2.5)]
+        (got,) = unclear.mark_invented(iter(parts), info(3.0, 0.2))
+        self.assertEqual((got.text, got.start, got.end), (RU, 0.0, 2.5))
+
+    def test_the_real_segment_and_word_classes(self) -> None:
+        try:
+            from faster_whisper.transcribe import Segment as RealSegment
+            from faster_whisper.transcribe import Word as RealWord
+        except ImportError:
+            self.skipTest("faster-whisper is only in the image")
+        real = RealSegment(
+            id=1,
+            seek=0,
+            start=0.0,
+            end=2.8,
+            text=CREDITS[0],
+            tokens=[1],
+            avg_logprob=-0.4,
+            compression_ratio=1.0,
+            no_speech_prob=0.3,
+            words=[
+                RealWord(float(i), i + 1.0, f" {t}", 0.5) for i, t in enumerate(CREDITS[0].split())
+            ],
+            temperature=0.0,
+        )
+        (got,) = unclear.mark_invented(iter([real]), info(2.8, 0.2))
+        self.assertIsInstance(got, RealSegment)
+        self.assertEqual("".join(w.word for w in got.words), RU)
 
     def test_no_segments_stay_no_segments(self) -> None:
         self.assertEqual(run([], 2.0, 0.1), [])

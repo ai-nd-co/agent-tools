@@ -17,6 +17,7 @@ token's two ends. Anything inside a token must be identical, so `we'll`/`well`, 
 `re-sign`/`resign` are refused. Then `text`, each segment's `text` and, when they line up one to
 one, the `words` entries take the punctuated tokens; the top-level `text` also takes the model's
 paragraph breaks (a blank line between paragraphs). Timestamps and every other field are unchanged.
+A transcript with an unclear mark (unclear.py) is never sent to the model.
 Otherwise, and on any error, timeout or busy model, the original answer is sent. The header
 `X-GS-Punctuated` says what happened: applied, unchanged, rejected, skipped, busy, timeout or error.
 The log line has counts and timings only, never text.

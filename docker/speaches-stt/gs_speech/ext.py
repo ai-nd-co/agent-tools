@@ -843,11 +843,11 @@ def install(env: Mapping[str, str] | None = None) -> State:
             BatchedInferencePipeline.generate_segment_batched
         )
 
-    drop_invented = parse_bool(env.get("GS_STT_DROP_INVENTED"), default=True)
-    if drop_invented:
+    mark_invented = parse_bool(env.get("GS_STT_MARK_INVENTED"), default=True)
+    if mark_invented:
         from faster_whisper import BatchedInferencePipeline
 
-        from gs_speech.nospeech import without_invented
+        from gs_speech.unclear import without_invented
 
         BatchedInferencePipeline.transcribe = without_invented(BatchedInferencePipeline.transcribe)
 
@@ -893,12 +893,12 @@ def install(env: Mapping[str, str] | None = None) -> State:
     setattr(WhisperModelManager, _INSTALLED_MARK, True)
     STATE = State(permits, limits, allow, langs, fallback=fallback)
     logger.info(
-        "gs_speech: whisper permits %d; batch size %s; fallback %s; drop invented %s; limits %s;"
+        "gs_speech: whisper permits %d; batch size %s; fallback %s; mark invented %s; limits %s;"
         " model allowlist %s; transcription languages %s",
         permits,
         batch_size or "default",
         "on" if fallback else "off",
-        "on" if drop_invented else "off",
+        "on" if mark_invented else "off",
         limits,
         "off" if allow is None else sorted(allow),
         "any" if langs is None else sorted(langs),

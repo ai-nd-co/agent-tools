@@ -77,6 +77,8 @@ import time
 import unicodedata
 from collections.abc import Awaitable, Callable, Mapping
 
+from gs_speech.unclear import has_mark
+
 logger = logging.getLogger("gs_speech.punct")
 
 PATH = "/v1/audio/transcriptions"
@@ -904,6 +906,8 @@ class Punctuate:
             return "skipped", body
         if not isinstance(text, str):
             return "skipped", body
+        if has_mark(text):
+            return "skipped", body  # the model would fill the gap from the context (unclear.py)
         tokens = text.split()
         wanted = longest_unpunctuated(tokens) >= self.min_run or (
             self.paragraph_min_words > 0 and len(tokens) >= self.paragraph_min_words

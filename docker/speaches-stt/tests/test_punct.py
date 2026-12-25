@@ -16,6 +16,7 @@ sys.path.insert(0, "/opt/gs-speech")
 
 import httpx  # noqa: E402
 from gs_speech import punct  # noqa: E402
+from gs_speech.unclear import MARK_EN, MARK_RU  # noqa: E402
 
 PATH = "/v1/audio/transcriptions"
 
@@ -484,6 +485,18 @@ class Hardening(unittest.TestCase):
         app = punct.Punctuate(whisper_app(verbose(BARE)), complete)
         state, _ = asyncio.run(app._punctuate_or_raise(json.dumps(verbose(BARE)).encode()))
         self.assertEqual(state, "error")
+
+    def test_a_transcript_with_an_unclear_mark_never_reaches_the_llm(self) -> None:
+        async def never(*_: object) -> str:
+            raise AssertionError("asked the LLM")
+
+        app = punct.Punctuate(whisper_app(verbose(BARE)), never, correct=never)
+        for mark in (MARK_RU, MARK_EN):
+            body = json.dumps(verbose(f"{BARE} {mark}")).encode()
+            for context in (None, "earlier words"):
+                self.assertEqual(
+                    asyncio.run(app._punctuate_or_raise(body, context)), ("skipped", body)
+                )
 
     def test_disconnect_cancels_the_pass_and_sends_nothing(self) -> None:
         started, cancelled = asyncio.Event(), []

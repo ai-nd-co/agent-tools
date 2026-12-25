@@ -893,8 +893,8 @@ def install(env: Mapping[str, str] | None = None) -> State:
     setattr(WhisperModelManager, _INSTALLED_MARK, True)
     STATE = State(permits, limits, allow, langs, fallback=fallback)
     logger.info(
-        "gs_speech: whisper permits %d; batch size %s; fallback %s; drop invented %s; limits %s; model allowlist %s;"
-        " transcription languages %s",
+        "gs_speech: whisper permits %d; batch size %s; fallback %s; drop invented %s; limits %s;"
+        " model allowlist %s; transcription languages %s",
         permits,
         batch_size or "default",
         "on" if fallback else "off",

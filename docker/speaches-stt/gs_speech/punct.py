@@ -622,8 +622,8 @@ def is_correction(
     return not reason, dropped, added, reason
 
 
-# local-llm is switched off for hours at a time (GPU0 trainings). Its Service then has no endpoint and
-# a connection hangs instead of being refused, so without this every note waited the whole timeout.
+# local-llm is switched off for hours at a time (GPU0 trainings). Its Service then has no endpoint
+# and a connection hangs instead of being refused, so without this every note waited the whole timeout.
 CONNECT_TIMEOUT_S = 1.0
 MAX_LLM_BYTES = 1024 * 1024  # an answer of max_tokens is far smaller; anything bigger is refused
 

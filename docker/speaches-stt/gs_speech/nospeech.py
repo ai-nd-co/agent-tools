@@ -1,7 +1,8 @@
 """Drops the text Whisper invents when nobody speaks.
 
-Whisper learned from subtitles, so a breath, a cough or a mumble that passes the speech detector can
-come back as a subtitle credit ("Субтитры делал DimaTorzok") or a sign-off ("Продолжение следует...").
+Whisper learned from subtitles, so a breath, a cough or a mumble that passes the speech detector
+can come back as a subtitle credit ("Субтитры делал DimaTorzok") or a sign-off ("Продолжение
+следует...").
 Two rules, both on the WHOLE text of a segment or clip, never on part of it, so real words are kept:
 
 1. A credit (CREDIT) is dropped wherever it is all a segment says. Nobody dictates one on its own.
@@ -11,8 +12,8 @@ Two rules, both on the WHOLE text of a segment or clip, never on part of it, so 
    "uz" or "tr", outside en/ru) does not look like noise. With a caller-given language there is no
    such measure, and rule 2 does not apply.
 
-What is left is an ordinary empty transcript, the answer for silence. The log carries numbers and the
-rule, never the text. Env: GS_STT_DROP_INVENTED (default on).
+What is left is an ordinary empty transcript, the answer for silence. The log carries numbers and
+the rule, never the text. Env: GS_STT_DROP_INVENTED (default on).
 """
 
 from __future__ import annotations
@@ -34,10 +35,12 @@ MAX_LANGUAGE_P = 0.4
 _NAME = r"\w+(?: \w+){0,2}"
 CREDIT = re.compile(
     r"(?:"
-    rf"(?:редактор )?субтитр(?:ы|ов) (?:с?делала?|создавала?|создала?|подготовила?|подогнала?) {_NAME}"
+    r"(?:редактор )?субтитр(?:ы|ов) "
+    rf"(?:с?делала?|создавала?|создала?|подготовила?|подогнала?) {_NAME}"
     rf"|редактор субтитров {_NAME}(?: корректор {_NAME})?"
     rf"|корректор {_NAME}"
-    r"|субтитры (?:сделаны|созданы|подготовлены|предоставлены) (?:сообществом|при поддержке|для) .{1,40}"
+    r"|субтитры (?:сделаны|созданы|подготовлены|предоставлены) "
+    r"(?:сообществом|при поддержке|для) .{1,40}"
     r"|(?:субтитры )?(?:от )?(?:сообщества )?amara org"
     r"|(?:subtitles|subtitled|captions|transcribed|transcription) by (?:the )?"
     r"(?:amara org community|dimatorzok|esa|castingwords)(?: .{1,20})?"

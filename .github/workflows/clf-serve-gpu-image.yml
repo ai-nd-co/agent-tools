@@ -1,0 +1,87 @@
+# Build, smoke and publish the Prosell sell-check classifier service's GPU runtime image (docker/clf-serve-gpu/Dockerfile)
+# to GHCR: python 3.12 and the classifier GPU Job's pinned CUDA 12.8 environment. The model and the code it runs are
+# NOT in the image (the pod fetches them by sha256 pin), so this image changes only when the environment does.
+#
+# As clf-serve-image.yml: the cluster pulls by DIGEST (a PR in k3s-gpu-cluster, terraform/89-prosell-classifier-serve.tf);
+# feature branches publish too, tagged by commit. The runner has no GPU: the smoke checks the CUDA build and imports, not
+# a kernel; the first GPU check is the pod's own load on the card.
+name: clf-serve GPU image
+
+on:
+  push:
+    branches: ['main', 'feat/**']
+    paths:
+      - 'docker/clf-serve-gpu/**'
+      - '.github/workflows/clf-serve-gpu-image.yml'
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/ai-nd-co/agent-tools-clf-serve-gpu
+
+concurrency:
+  group: clf-serve-gpu-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # The CUDA wheels need ~7 GB unpacked, twice during a docker build: make room on the hosted runner.
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af >/dev/null
+          df -h /
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_SHA::12}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          docker build -f docker/clf-serve-gpu/Dockerfile -t "$IMAGE:$tag" .
+
+      # The environment must import with no network, as uid 1000, with torch's CUDA 12.8 build; the wrapper's standard
+      # library pieces must be there. No GPU on the runner, so no kernel runs here.
+      - name: Smoke
+        run: |
+          set -euo pipefail
+          out=$(docker run --rm --network none "$IMAGE:$TAG" python3 -c '
+          import os, http.server, select, subprocess, urllib.request, torch, torchvision, transformers, safetensors, accelerate, PIL, numpy
+          assert os.getuid() == 1000, os.getuid()
+          assert torch.__version__ == "2.9.1+cu128", torch.__version__
+          assert torch.version.cuda == "12.8", torch.version.cuda
+          flags = torch._C._cuda_getArchFlags()   # compile-time: needs no GPU (get_arch_list() is empty without one)
+          assert "sm_86" in flags.split(), flags  # the RTX 3060
+          assert transformers.__version__ == "5.24.1", transformers.__version__
+          print("ok", torch.__version__, torch.version.cuda, transformers.__version__)
+          ')
+          echo "$out"
+          echo "$out" | grep -q "^ok 2.9.1+cu128 12.8 5.24.1$" || { echo "::error::the environment smoke failed"; exit 1; }
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$TAG"
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            docker tag "$IMAGE:$TAG" "$IMAGE:main"
+            docker push "$IMAGE:main"
+          fi
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+          {
+            echo "## clf-serve GPU image"
+            echo
+            echo "Pin this in k3s-gpu-cluster terraform/89-prosell-classifier-serve.tf:"
+            echo
+            echo '```'
+            echo "$digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$digest"

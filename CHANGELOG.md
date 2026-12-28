@@ -1,3 +1,9 @@
+## [0.10.1](https://github.com/ai-nd-co/agent-tools/compare/py-v0.10.0...py-v0.10.1) (2026-12-28)
+
+### Bug Fixes
+
+* **speaches-stt:** a listed name may only replace words that sound like it ([#33](https://github.com/ai-nd-co/agent-tools/issues/33)) ([950e835](https://github.com/ai-nd-co/agent-tools/commit/950e83500453d9fe774976ec4d387045c280018d))
+
 ## [0.10.0](https://github.com/ai-nd-co/agent-tools/compare/py-v0.9.2...py-v0.10.0) (2026-12-25)
 
 ### Features

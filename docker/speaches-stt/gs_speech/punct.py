@@ -78,7 +78,7 @@ import math
 import re
 import time
 import unicodedata
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 
 from gs_speech.unclear import has_mark
 
@@ -634,26 +634,32 @@ def _listed(*tokens: str) -> str:
 
 
 def _offered_name(src: list[str], got: list[str], i1: int, i2: int, j1: int, j2: int) -> bool:
-    """Whether src[i1:i2] -> got[j1:j2] puts in a name of the list that no words there sound like.
+    """Whether src[i1:i2] -> got[j1:j2] puts in a listed name that no words there sound like.
 
-    The list is always in front of the model, so it may offer a name nobody said ("manager
-    workflow" -> "vox-flow", 2026-12-28). Each name needs one or two words of its own that sound
-    like its spelling or one of its forms in LISTED_NAMES. The unchanged word on either side counts too:
-    "approval flow" -> "Vox Flow" changes one word only.
+    The list of SYSTEM_CORRECT is always in front of the model, so it may offer a name nobody said
+    ("manager workflow" -> "vox-flow", 2026-12-28). A name of two words may be half changed only
+    ("approval flow" -> "Vox Flow"), so for those the unchanged word on either side counts too.
     """
     new = [part for token in got[j1:j2] for part in token.split("/")]
     wide = got[max(0, j1 - 1) : j1] + new + got[j2 : j2 + 1]
-    names = [*map(_listed, new), *map(_listed, wide, wide[1:])]
-    src = src[max(0, i1 - 1) : i2 + 1]
+    return not (
+        _heard(map(_listed, new), src[i1:i2])
+        and _heard(map(_listed, wide, wide[1:]), src[max(0, i1 - 1) : i2 + 1])
+    )
+
+
+def _heard(names: Iterable[str], src: list[str]) -> bool:
+    """Whether each name has one or two words of its own in `src` that sound like it: like its
+    spelling or one of its forms in LISTED_NAMES."""
     free = [True] * len(src)
     for name in filter(None, names):
         forms = (name, *LISTED_NAMES[name])
         runs = [(i, i + n) for n in (1, 2) for i in range(len(src) - n + 1) if all(free[i : i + n])]
         best = max(runs, key=lambda run: _alike(src[slice(*run)], forms), default=None)
         if best is None or _alike(src[slice(*best)], forms) <= NAME_ALIKE:
-            return True
+            return False
         free[slice(*best)] = [False] * (best[1] - best[0])
-    return False
+    return True
 
 
 def _alike(tokens: list[str], forms: tuple[str, ...]) -> float:

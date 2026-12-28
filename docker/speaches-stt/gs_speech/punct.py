@@ -626,6 +626,13 @@ def _sound_form(tokens: list[str]) -> str:
     return re.sub(r"[^a-z0-9]", "", text)
 
 
+def _listed(token: str) -> str:
+    """The listed name a token is, or "": also with 's and with any hyphen, or none ("voxflow")."""
+    word = unicodedata.normalize("NFKC", _bare(token)).translate(APOSTROPHES).removesuffix("'s")
+    word = HYPHENS.sub("", word)
+    return next((name for name in LISTED_NAMES if name.replace("-", "") == word), "")
+
+
 def _offered_name(src: list[str], got: list[str]) -> bool:
     """Whether `got` puts in a name of SYSTEM_CORRECT's list that no words of `src` sound like.
 
@@ -634,8 +641,8 @@ def _offered_name(src: list[str], got: list[str]) -> bool:
     sound like its spelling or one of its forms in LISTED_NAMES.
     """
     free = [True] * len(src)
-    for name in map(_key, got):
-        if name not in LISTED_NAMES:
+    for name in map(_listed, got):
+        if not name:
             continue
         forms = (name, *LISTED_NAMES[name])
         runs = [(i, i + n) for n in (1, 2) for i in range(len(src) - n + 1) if all(free[i : i + n])]

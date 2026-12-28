@@ -38,8 +38,9 @@ timings belong to Whisper's words. An answer that changed no word is used as in 
 currency or percent counts) or to a negation, an insertion of more than one token, a deletion of
 anything but a repeat or a sound, and a replacement of more than 2 tokens on either side. It does
 not police person names: a context can make the model swap one name for another. A name of the
-prompt's own list, though, may only replace words that sound like it (LISTED_NAMES). A refused answer
-sends the original (rejected); its punctuation is not reused, as it can put a stop mid-sentence.
+prompt's own list, though, may only replace words that sound like it (LISTED_NAMES). A refused
+answer sends the original (rejected); its punctuation is not reused, as it can put a stop
+mid-sentence.
 The log line has counts and the refusal's kind only.
 
 Hesitation sounds: after the guard, correction mode removes hesitation sounds ("um", "ммм"; SOUNDS)
@@ -137,9 +138,9 @@ SYSTEM_CORRECT = (
 # policed: the owner chose free correction, and a context can talk the model into another name.
 CORRECT_MAX_SHARE = 0.10
 # The names of the list in SYSTEM_CORRECT as _key writes them, each with further forms it is heard
-# in (as _sound_form writes them). Without k3s, which Whisper spells in too many ways, and without the
-# "Code" of Claude Code, an ordinary word. One of them may only replace words that sound like it,
-# more than NAME_ALIKE of the letters in common; "code" and "codex" are exactly 0.8 (_offered_name).
+# in. Without k3s, which Whisper spells in too many ways, and without the "Code" of Claude Code, an
+# ordinary word. One of them may only replace words that sound like it, more than NAME_ALIKE of the
+# letters in common; "code" and "codex" are exactly 0.8 (_offered_name).
 LISTED_NAMES: dict[str, tuple[str, ...]] = {
     "codex": (),
     "claude": ("klod", "kloud"),
@@ -147,7 +148,7 @@ LISTED_NAMES: dict[str, tuple[str, ...]] = {
     "whisper": ("uisper",),
     "vox-flow": ("voksflou",),
     "fortex": (),
-    "eld": ("ld", "ield"),
+    "eld": ("ld",),
     "agent-hub": ("eidzhenthab", "adzhenthab"),
     "telegram": (),
     "asana": (),
@@ -629,21 +630,30 @@ def _offered_name(src: list[str], got: list[str]) -> bool:
     """Whether `got` puts in a name of SYSTEM_CORRECT's list that no words of `src` sound like.
 
     The list is always in front of the model, so it may offer a name nobody said ("manager
-    workflow" -> "vox-flow", 2026-12-28). Each name is compared with every run of up to three of
-    the replaced words, by its spelling and by its forms in LISTED_NAMES.
+    workflow" -> "vox-flow", 2026-12-28). Each name needs one or two replaced words of its own that
+    sound like its spelling or one of its forms in LISTED_NAMES.
     """
-    names = ({_key(t) for t in got} & LISTED_NAMES.keys()) - {_key(t) for t in src}
-    if not names:
-        return False
-    runs = [_sound_form(src[i : i + n]) for n in (1, 2, 3) for i in range(len(src) - n + 1)]
-    return not all(
-        any(
-            0 < len(run) <= MAX_NAME_SOUND
-            and difflib.SequenceMatcher(None, run, form, autojunk=False).ratio() > NAME_ALIKE
-            for run in runs
-            for form in (_sound_form([name]), *LISTED_NAMES[name])
-        )
-        for name in names
+    free = [True] * len(src)
+    for name in map(_key, got):
+        if name not in LISTED_NAMES:
+            continue
+        forms = (name, *LISTED_NAMES[name])
+        runs = [(i, i + n) for n in (1, 2) for i in range(len(src) - n + 1) if all(free[i : i + n])]
+        best = max(runs, key=lambda run: _alike(src[slice(*run)], forms), default=None)
+        if best is None or _alike(src[slice(*best)], forms) <= NAME_ALIKE:
+            return True
+        free[slice(*best)] = [False] * (best[1] - best[0])
+    return False
+
+
+def _alike(tokens: list[str], forms: tuple[str, ...]) -> float:
+    """How much the tokens sound like the nearest of the forms, 0 to 1."""
+    said = _sound_form(tokens)
+    if not 0 < len(said) <= MAX_NAME_SOUND:
+        return 0.0
+    return max(
+        difflib.SequenceMatcher(None, said, _sound_form([form]), autojunk=False).ratio()
+        for form in forms
     )
 
 

@@ -953,6 +953,9 @@ class Correction(unittest.TestCase):
             ("mind the gap please", "Mind the GPU please."),
             ("do it soon please", "Do it Asana please."),
             ("read the code first", "Read the Codex first."),
+            ("check the field name", "Check the ELD name."),
+            ("check cloud tools now", "Check Claude claude-tools now."),
+            ("ask cloud now", "Ask Claude Claude now."),
         ):
             self.assertEqual(punct.is_correction(src.split(), got.split())[3], "name", (src, got))
         for src, got in (
@@ -964,6 +967,8 @@ class Correction(unittest.TestCase):
             ("the for tex server is down", "The Fortex server is down."),
             ("the forex server is down", "The Fortex server is down."),
             ("open box flow now", "Open vox-flow now."),
+            ("ask codecs cloud now", "Ask Codex Claude now."),
+            ("read claude tools first", "Read claude-tools first."),
             ("открой вокс флоу сейчас", "Открой vox-flow сейчас."),
             ("ask agent hub about it", "Ask agent-hub about it."),
             ("спроси эйджент хаб сейчас", "Спроси agent-hub сейчас."),

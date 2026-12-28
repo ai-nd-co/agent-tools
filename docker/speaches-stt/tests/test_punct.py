@@ -939,6 +939,29 @@ class Correction(unittest.TestCase):
         ):
             self.assertEqual(punct.is_correction(src.split(), got.split())[3], "", (src, got))
 
+    def test_a_listed_name_must_sound_like_the_words_it_replaces(self) -> None:
+        # 2026-12-28: the owner said "manager workflow", the model wrote "vox-flow" from its list
+        context = "Agent: vox-flow needs word times. Codex runs the audit."
+        for src, got, chat, why in (
+            ("you use manager workflow and audit", "You use vox-flow and audit.", "", "name"),
+            ("you use manager workflow and audit", "You use vox-flow and audit.", context, "name"),
+            ("use the workflow please", "Use the vox-flow please.", "", "name"),
+            ("run the audit now", "Run the Codex audit now.", context, "name"),
+            ("покажи план сегодня", "Покажи Asana сегодня.", "", "name"),
+            ("run the codecs audit", "Run the Codex audit.", "", ""),
+            ("запусти кодекс сегодня", "Запусти Codex сегодня.", "", ""),
+            ("спроси клод про это", "Спроси Claude про это.", "", ""),
+            ("наш виспер ошибся", "Наш Whisper ошибся.", "", ""),
+            ("the for tex server is down", "The Fortex server is down.", "", ""),
+            ("the forex server is down", "The Fortex server is down.", "", ""),
+            ("open vox flow now", "Open vox-flow now.", "", ""),
+            ("open box flow now", "Open vox-flow now.", context, ""),
+            ("ask agent hub about it", "Ask agent-hub about it.", "", ""),
+            ("vox-flow and the workflow too", "Vox-flow and the vox-flow too.", "", "name"),
+        ):
+            result = punct.is_correction(src.split(), got.split(), context=chat)
+            self.assertEqual(result[3], why, (src, got, bool(chat)))
+
     def test_guard_drops_only_sounds_and_repeats(self) -> None:
         for src, got, why in (
             ("the the tests pass", "The tests pass.", ""),

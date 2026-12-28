@@ -135,6 +135,22 @@ SYSTEM_CORRECT = (
 # sound, and one replacement spans at most MAX_REPLACE tokens on either side. Person names are not
 # policed: the owner chose free correction, and a context can talk the model into another name.
 CORRECT_MAX_SHARE = 0.10
+# The names of the list in SYSTEM_CORRECT as _key writes them, without k3s (Whisper spells it in too
+# many ways). One of them may only replace words that sound like it (see _offered_name).
+LISTED_NAMES = frozenset(
+    "codex claude claude-tools whisper vox-flow fortex eld agent-hub telegram asana terraform "
+    "gpu".split()
+)
+LATIN = str.maketrans(
+    dict(
+        zip(
+            "абвгдежзийклмнопрстуфхцчшщъыьэюя",
+            "a b v g d e zh z i i k l m n o p r s t u f h ts ch sh sch".split()
+            + ["", "i", "", "e", "u", "ya"],
+            strict=True,
+        )
+    )
+)
 CORRECT_MIN_ALLOWED = 2
 CORRECT_MIN_COUNT_RATIO = 0.5
 # Words that may flip a note's meaning: a correction that drops, adds or replaces one is refused
@@ -586,11 +602,44 @@ def _moved(sm: difflib.SequenceMatcher, src: list[str], got: list[str]) -> bool:
     return False
 
 
+def _sound_form(tokens: list[str]) -> str:
+    """The tokens as one rough Latin string by sound: кодекс, codecs and Codex are all "kodeks"."""
+    text = "".join(_key(t) for t in tokens).translate(LATIN)
+    for a, b in (("wh", "v"), ("ph", "f"), ("ck", "k"), ("x", "ks"), ("c", "k"), ("q", "k")):
+        text = text.replace(a, b)
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def _sounds_alike(a: list[str], b: list[str], share: float) -> bool:
+    x, y = _sound_form(a), _sound_form(b)
+    pairs = ((x, y), (re.sub("[aeiouy]", "", x), re.sub("[aeiouy]", "", y)))
+    return any(
+        u and v and difflib.SequenceMatcher(None, u, v, autojunk=False).ratio() >= share
+        for u, v in pairs
+    )
+
+
+def _offered_name(src: list[str], got: list[str], context: frozenset[str]) -> bool:
+    """Whether `got` puts in a name of SYSTEM_CORRECT's list that does not sound like `src`.
+
+    The list is always in front of the model, so it may offer a name nobody said ("manager
+    workflow" -> "vox-flow", 2026-12-28). A name the chat has used may sound a little less alike.
+    """
+    new = {_key(t) for t in got} & LISTED_NAMES - {_key(t) for t in src}
+    if not new:
+        return False
+    return not _sounds_alike(src, got, 0.6 if new <= context else 0.8)
+
+
 def is_correction(
-    src: list[str], got: list[str], sounds: frozenset[str] = SOUNDS
+    src: list[str],
+    got: list[str],
+    sounds: frozenset[str] = SOUNDS,
+    context: str = "",
 ) -> tuple[bool, int, int, str]:
     """Whether `got` corrects `src` rather than rewriting it; tokens dropped and added; and the
-    reason for a refusal ("" when accepted). `sounds` may be dropped (see note_sounds).
+    reason for a refusal ("" when accepted). `sounds` may be dropped (see note_sounds);
+    `context` is what the model was given with the note (see _offered_name).
 
     Lengths that cannot pass are refused before the alignment, whose cost grows with both; the
     counts are then the length difference only.
@@ -602,6 +651,7 @@ def is_correction(
         None, [_key(t) for t in src], [_key(t) for t in got], autojunk=False
     )
     kept, reason, droppable = 0, "", None
+    known = frozenset(_key(t) for t in context.split())
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             kept += i2 - i1
@@ -617,6 +667,8 @@ def is_correction(
             reason = "" if _dropped_ok(src, i1, i2, droppable) else "deletion"
         elif tag == "replace" and max(i2 - i1, j2 - j1) > MAX_REPLACE:
             reason = "replacement"
+        if not reason and tag != "delete" and _offered_name(src[i1:i2], got[j1:j2], known):
+            reason = "name"
     dropped, added = len(src) - kept, len(got) - kept
     if not reason and (dropped > allowed or added > allowed):
         reason = "share"
@@ -975,7 +1027,7 @@ class Punctuate:
                         # Words changed. Aligning takes up to about 1.2 s on 3,000 repeats of one
                         # word (a Whisper loop), so it runs in a thread, within the deadline.
                         return await _in_thread(
-                            self._corrected, payload, tokens, body, text, bool(context)
+                            self._corrected, payload, tokens, body, text, context
                         )
         except TimeoutError:
             return ("timeout" if holding else "busy"), body
@@ -991,10 +1043,12 @@ class Punctuate:
         return "applied", json.dumps(new, ensure_ascii=False).encode()
 
     def _corrected(
-        self, payload: dict, tokens: list[str], body: bytes, text: str, with_context: bool
+        self, payload: dict, tokens: list[str], body: bytes, text: str, context: str
     ) -> tuple[str, bytes]:
         """A correction that changed words: the new top-level text, or the fallback if refused."""
-        ok, dropped, added, reason = is_correction(tokens, text.split(), note_sounds(payload))
+        ok, dropped, added, reason = is_correction(
+            tokens, text.split(), note_sounds(payload), context
+        )
         logger.info(
             "punct: correction %s, %d words, %d dropped, %d added, count ratio %.2f, context %s",
             "accepted" if ok else f"refused ({reason})",
@@ -1002,7 +1056,7 @@ class Punctuate:
             dropped,
             added,
             len(text.split()) / len(tokens),
-            "yes" if with_context else "no",
+            "yes" if context else "no",
         )
         if ok:
             return "corrected", json.dumps({**payload, "text": text}, ensure_ascii=False).encode()

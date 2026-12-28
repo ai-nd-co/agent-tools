@@ -37,8 +37,10 @@ timings belong to Whisper's words. An answer that changed no word is used as in 
 (applied or unchanged). It also refuses any change to a number (digits compared exactly, so a sign,
 currency or percent counts) or to a negation, an insertion of more than one token, a deletion of
 anything but a repeat or a sound, and a replacement of more than 2 tokens on either side. It does
-not police person names: a context can make the model swap one name for another. A refused answer
-sends the original (rejected); its punctuation is not reused, as it can put a stop mid-sentence.
+not police person names: a context can make the model swap one name for another. A name of the
+prompt's own list, though, may only replace words that sound like it (LISTED_NAMES). A refused
+answer sends the original (rejected); its punctuation is not reused, as it can put a stop
+mid-sentence.
 The log line has counts and the refusal's kind only.
 
 Hesitation sounds: after the guard, correction mode removes hesitation sounds ("um", "ммм"; SOUNDS)
@@ -76,7 +78,7 @@ import math
 import re
 import time
 import unicodedata
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 
 from gs_speech.unclear import has_mark
 
@@ -135,6 +137,36 @@ SYSTEM_CORRECT = (
 # sound, and one replacement spans at most MAX_REPLACE tokens on either side. Person names are not
 # policed: the owner chose free correction, and a context can talk the model into another name.
 CORRECT_MAX_SHARE = 0.10
+# The names of the list in SYSTEM_CORRECT as _key writes them, each with further forms it is heard
+# in. Without k3s, which Whisper spells in too many ways, and without the "Code" of Claude Code, an
+# ordinary word. One of them may only replace words that sound like it, more than NAME_ALIKE of the
+# letters in common; "code" and "codex" are exactly 0.8 (_offered_name).
+LISTED_NAMES: dict[str, tuple[str, ...]] = {
+    "codex": (),
+    "claude": ("klod", "kloud"),
+    "claude-tools": ("klodtuls", "kloudtools"),
+    "whisper": ("uisper",),
+    "vox-flow": ("voksflou",),
+    "fortex": (),
+    "eld": ("ld",),
+    "agent-hub": ("eidzhenthab", "adzhenthab"),
+    "telegram": (),
+    "asana": (),
+    "terraform": (),
+    "gpu": ("dzhipiu", "gipiu"),
+}
+NAME_ALIKE = 0.8
+MAX_NAME_SOUND = 24  # the longest form has 11 letters; longer words are no such name, and cost time
+LATIN = str.maketrans(
+    dict(
+        zip(
+            "абвгдежзийклмнопрстуфхцчшщъыьэюя",
+            "a b v g d e zh z i i k l m n o p r s t u f h ts ch sh sch".split()
+            + ["", "i", "", "e", "u", "ya"],
+            strict=True,
+        )
+    )
+)
 CORRECT_MIN_ALLOWED = 2
 CORRECT_MIN_COUNT_RATIO = 0.5
 # Words that may flip a note's meaning: a correction that drops, adds or replaces one is refused
@@ -586,6 +618,61 @@ def _moved(sm: difflib.SequenceMatcher, src: list[str], got: list[str]) -> bool:
     return False
 
 
+def _sound_form(tokens: list[str]) -> str:
+    """The tokens as one rough Latin string by sound: кодекс, codecs and Codex are all "kodeks"."""
+    text = "".join(_key(t) for t in tokens).translate(LATIN)
+    for a, b in (("wh", "v"), ("ph", "f"), ("ck", "k"), ("x", "ks"), ("c", "k"), ("q", "k")):
+        text = text.replace(a, b)
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def _listed(*tokens: str) -> str:
+    """The listed name the tokens are, or "": also with 's, with any hyphen or none ("Vox Flow")."""
+    word = unicodedata.normalize("NFKC", "".join(map(_bare, tokens))).translate(APOSTROPHES)
+    word = HYPHENS.sub("", word.removesuffix("'s"))
+    return next((name for name in LISTED_NAMES if name.replace("-", "") == word), "")
+
+
+def _offered_name(src: list[str], got: list[str], i1: int, i2: int, j1: int, j2: int) -> bool:
+    """Whether src[i1:i2] -> got[j1:j2] puts in a listed name that no words there sound like.
+
+    The list of SYSTEM_CORRECT is always in front of the model, so it may offer a name nobody said
+    ("manager workflow" -> "vox-flow", 2026-12-28). A name of two words may be half changed only
+    ("approval flow" -> "Vox Flow"), so for those the unchanged word on either side counts too.
+    """
+    new = [part for token in got[j1:j2] for part in token.split("/")]
+    wide = got[max(0, j1 - 1) : j1] + new + got[j2 : j2 + 1]
+    return not (
+        _heard(map(_listed, new), src[i1:i2])
+        and _heard(map(_listed, wide, wide[1:]), src[max(0, i1 - 1) : i2 + 1])
+    )
+
+
+def _heard(names: Iterable[str], src: list[str]) -> bool:
+    """Whether each name has one or two words of its own in `src` that sound like it: like its
+    spelling or one of its forms in LISTED_NAMES."""
+    free = [True] * len(src)
+    for name in filter(None, names):
+        forms = (name, *LISTED_NAMES[name])
+        runs = [(i, i + n) for n in (1, 2) for i in range(len(src) - n + 1) if all(free[i : i + n])]
+        best = max(runs, key=lambda run: _alike(src[slice(*run)], forms), default=None)
+        if best is None or _alike(src[slice(*best)], forms) <= NAME_ALIKE:
+            return False
+        free[slice(*best)] = [False] * (best[1] - best[0])
+    return True
+
+
+def _alike(tokens: list[str], forms: tuple[str, ...]) -> float:
+    """How much the tokens sound like the nearest of the forms, 0 to 1."""
+    said = _sound_form(tokens)
+    if not 0 < len(said) <= MAX_NAME_SOUND:
+        return 0.0
+    return max(
+        difflib.SequenceMatcher(None, said, _sound_form([form]), autojunk=False).ratio()
+        for form in forms
+    )
+
+
 def is_correction(
     src: list[str], got: list[str], sounds: frozenset[str] = SOUNDS
 ) -> tuple[bool, int, int, str]:
@@ -617,6 +704,8 @@ def is_correction(
             reason = "" if _dropped_ok(src, i1, i2, droppable) else "deletion"
         elif tag == "replace" and max(i2 - i1, j2 - j1) > MAX_REPLACE:
             reason = "replacement"
+        if not reason and tag != "delete" and _offered_name(src, got, i1, i2, j1, j2):
+            reason = "name"
     dropped, added = len(src) - kept, len(got) - kept
     if not reason and (dropped > allowed or added > allowed):
         reason = "share"

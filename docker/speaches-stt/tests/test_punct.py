@@ -939,6 +939,61 @@ class Correction(unittest.TestCase):
         ):
             self.assertEqual(punct.is_correction(src.split(), got.split())[3], "", (src, got))
 
+    def test_a_listed_name_must_sound_like_the_words_it_replaces(self) -> None:
+        # 2026-12-28: the owner said "manager workflow", the model wrote "vox-flow" from its list
+        for src, got in (
+            ("you use manager workflow and audit", "You use vox-flow and audit."),
+            ("you use manager workflow and audit", "You use manager vox-flow and audit."),
+            ("vox-flow and the workflow too", "Vox-flow and the vox-flow too."),
+            ("run the audit now", "Run the Codex audit now."),
+            ("run diagnostics now", "Run GPU diagnostic now."),
+            ("покажи план сегодня", "Покажи Asana сегодня."),
+            ("it is cold here", "It is Claude here."),
+            ("the old report", "The ELD report."),
+            ("mind the gap please", "Mind the GPU please."),
+            ("do it soon please", "Do it Asana please."),
+            ("read the code first", "Read the Codex first."),
+            ("check the field name", "Check the ELD name."),
+            ("please check logs now", "Please check Codex’s logs now."),
+            ("please check logs now", "Please check Codex's logs now."),
+            ("use manager workflow today", "Use vox\u2011flow today."),
+            ("use manager workflow today", "Use voxflow today."),
+            ("use manager workflow today", "Use Vox Flow today."),
+            ("check the approval flow now", "Check the Vox Flow now."),
+            ("check the flow now", "Check the Vox Flow now."),
+            ("check our cloud costs", "Check Claude's cloud costs."),
+            ("check cloud usage now", "Check Claude's cloud usage now."),
+            ("run the audit now", "Run the Codex/Claude audit now."),
+            ("check cloud tools now", "Check Claude claude-tools now."),
+            ("ask cloud now", "Ask Claude Claude now."),
+        ):
+            self.assertEqual(punct.is_correction(src.split(), got.split())[3], "name", (src, got))
+        for src, got in (
+            ("run the codecs audit", "Run the Codex audit."),
+            ("запусти кодекс сегодня", "Запусти Codex сегодня."),
+            ("спроси клод про это", "Спроси Claude про это."),
+            ("ask cloud code to merge", "Ask Claude Code to merge."),
+            ("наш виспер ошибся", "Наш Whisper ошибся."),
+            ("the for tex server is down", "The Fortex server is down."),
+            ("the forex server is down", "The Fortex server is down."),
+            ("open box flow now", "Open vox-flow now."),
+            ("ask codecs cloud now", "Ask Codex Claude now."),
+            ("open box flow now", "Open Vox Flow now."),
+            ("read cloud's answer now", "Read Claude's answer now."),
+            ("read claude tools first", "Read claude-tools first."),
+            ("открой вокс флоу сейчас", "Открой vox-flow сейчас."),
+            ("ask agent hub about it", "Ask agent-hub about it."),
+            ("спроси эйджент хаб сейчас", "Спроси agent-hub сейчас."),
+            ("на джипию мало места", "На GPU мало места."),
+            ("the ld device is off", "The ELD device is off."),
+        ):
+            self.assertEqual(punct.is_correction(src.split(), got.split())[3], "", (src, got))
+
+    def test_the_name_check_is_cheap_on_huge_tokens(self) -> None:
+        begin = time.perf_counter()
+        ok = punct.is_correction(["ab" * 50000, "please"], ["Codex", "please."])[0]
+        self.assertEqual((ok, time.perf_counter() - begin < 1), (False, True))
+
     def test_guard_drops_only_sounds_and_repeats(self) -> None:
         for src, got, why in (
             ("the the tests pass", "The tests pass.", ""),

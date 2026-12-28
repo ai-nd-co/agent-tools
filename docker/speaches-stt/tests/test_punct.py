@@ -941,26 +941,41 @@ class Correction(unittest.TestCase):
 
     def test_a_listed_name_must_sound_like_the_words_it_replaces(self) -> None:
         # 2026-12-28: the owner said "manager workflow", the model wrote "vox-flow" from its list
-        context = "Agent: vox-flow needs word times. Codex runs the audit."
-        for src, got, chat, why in (
-            ("you use manager workflow and audit", "You use vox-flow and audit.", "", "name"),
-            ("you use manager workflow and audit", "You use vox-flow and audit.", context, "name"),
-            ("use the workflow please", "Use the vox-flow please.", "", "name"),
-            ("run the audit now", "Run the Codex audit now.", context, "name"),
-            ("покажи план сегодня", "Покажи Asana сегодня.", "", "name"),
-            ("run the codecs audit", "Run the Codex audit.", "", ""),
-            ("запусти кодекс сегодня", "Запусти Codex сегодня.", "", ""),
-            ("спроси клод про это", "Спроси Claude про это.", "", ""),
-            ("наш виспер ошибся", "Наш Whisper ошибся.", "", ""),
-            ("the for tex server is down", "The Fortex server is down.", "", ""),
-            ("the forex server is down", "The Fortex server is down.", "", ""),
-            ("open vox flow now", "Open vox-flow now.", "", ""),
-            ("open box flow now", "Open vox-flow now.", context, ""),
-            ("ask agent hub about it", "Ask agent-hub about it.", "", ""),
-            ("vox-flow and the workflow too", "Vox-flow and the vox-flow too.", "", "name"),
+        for src, got in (
+            ("you use manager workflow and audit", "You use vox-flow and audit."),
+            ("you use manager workflow and audit", "You use manager vox-flow and audit."),
+            ("vox-flow and the workflow too", "Vox-flow and the vox-flow too."),
+            ("run the audit now", "Run the Codex audit now."),
+            ("run diagnostics now", "Run GPU diagnostic now."),
+            ("покажи план сегодня", "Покажи Asana сегодня."),
+            ("it is cold here", "It is Claude here."),
+            ("the old report", "The ELD report."),
+            ("mind the gap please", "Mind the GPU please."),
+            ("do it soon please", "Do it Asana please."),
+            ("read the code first", "Read the Codex first."),
         ):
-            result = punct.is_correction(src.split(), got.split(), context=chat)
-            self.assertEqual(result[3], why, (src, got, bool(chat)))
+            self.assertEqual(punct.is_correction(src.split(), got.split())[3], "name", (src, got))
+        for src, got in (
+            ("run the codecs audit", "Run the Codex audit."),
+            ("запусти кодекс сегодня", "Запусти Codex сегодня."),
+            ("спроси клод про это", "Спроси Claude про это."),
+            ("ask cloud code to merge", "Ask Claude Code to merge."),
+            ("наш виспер ошибся", "Наш Whisper ошибся."),
+            ("the for tex server is down", "The Fortex server is down."),
+            ("the forex server is down", "The Fortex server is down."),
+            ("open box flow now", "Open vox-flow now."),
+            ("открой вокс флоу сейчас", "Открой vox-flow сейчас."),
+            ("ask agent hub about it", "Ask agent-hub about it."),
+            ("спроси эйджент хаб сейчас", "Спроси agent-hub сейчас."),
+            ("на джипию мало места", "На GPU мало места."),
+            ("the ld device is off", "The ELD device is off."),
+        ):
+            self.assertEqual(punct.is_correction(src.split(), got.split())[3], "", (src, got))
+
+    def test_the_name_check_is_cheap_on_huge_tokens(self) -> None:
+        begin = time.perf_counter()
+        ok = punct.is_correction(["ab" * 50000, "please"], ["Codex", "please."])[0]
+        self.assertEqual((ok, time.perf_counter() - begin < 1), (False, True))
 
     def test_guard_drops_only_sounds_and_repeats(self) -> None:
         for src, got, why in (

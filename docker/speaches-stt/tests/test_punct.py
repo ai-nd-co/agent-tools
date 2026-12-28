@@ -959,6 +959,9 @@ class Correction(unittest.TestCase):
             ("use manager workflow today", "Use vox\u2011flow today."),
             ("use manager workflow today", "Use voxflow today."),
             ("use manager workflow today", "Use Vox Flow today."),
+            ("check the approval flow now", "Check the Vox Flow now."),
+            ("check the flow now", "Check the Vox Flow now."),
+            ("run the audit now", "Run the Codex/Claude audit now."),
             ("check cloud tools now", "Check Claude claude-tools now."),
             ("ask cloud now", "Ask Claude Claude now."),
         ):

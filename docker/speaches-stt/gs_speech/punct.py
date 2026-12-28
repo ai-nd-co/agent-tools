@@ -633,15 +633,20 @@ def _listed(*tokens: str) -> str:
     return next((name for name in LISTED_NAMES if name.replace("-", "") == word), "")
 
 
-def _offered_name(src: list[str], got: list[str]) -> bool:
-    """Whether `got` puts in a name of SYSTEM_CORRECT's list that no words of `src` sound like.
+def _offered_name(src: list[str], got: list[str], i1: int, i2: int, j1: int, j2: int) -> bool:
+    """Whether src[i1:i2] -> got[j1:j2] puts in a name of the list that no words there sound like.
 
     The list is always in front of the model, so it may offer a name nobody said ("manager
-    workflow" -> "vox-flow", 2026-12-28). Each name needs one or two replaced words of its own that
-    sound like its spelling or one of its forms in LISTED_NAMES.
+    workflow" -> "vox-flow", 2026-12-28). Each name needs one or two words of its own that sound
+    like its spelling or one of its forms in LISTED_NAMES. The unchanged word on either side counts too:
+    "approval flow" -> "Vox Flow" changes one word only.
     """
+    new = [part for token in got[j1:j2] for part in token.split("/")]
+    wide = got[max(0, j1 - 1) : j1] + new + got[j2 : j2 + 1]
+    names = [*map(_listed, new), *map(_listed, wide, wide[1:])]
+    src = src[max(0, i1 - 1) : i2 + 1]
     free = [True] * len(src)
-    for name in filter(None, [*map(_listed, got), *map(_listed, got, got[1:])]):
+    for name in filter(None, names):
         forms = (name, *LISTED_NAMES[name])
         runs = [(i, i + n) for n in (1, 2) for i in range(len(src) - n + 1) if all(free[i : i + n])]
         best = max(runs, key=lambda run: _alike(src[slice(*run)], forms), default=None)
@@ -693,7 +698,7 @@ def is_correction(
             reason = "" if _dropped_ok(src, i1, i2, droppable) else "deletion"
         elif tag == "replace" and max(i2 - i1, j2 - j1) > MAX_REPLACE:
             reason = "replacement"
-        if not reason and tag != "delete" and _offered_name(src[i1:i2], got[j1:j2]):
+        if not reason and tag != "delete" and _offered_name(src, got, i1, i2, j1, j2):
             reason = "name"
     dropped, added = len(src) - kept, len(got) - kept
     if not reason and (dropped > allowed or added > allowed):

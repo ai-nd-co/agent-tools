@@ -958,6 +958,7 @@ class Correction(unittest.TestCase):
             ("please check logs now", "Please check Codex's logs now."),
             ("use manager workflow today", "Use vox\u2011flow today."),
             ("use manager workflow today", "Use voxflow today."),
+            ("use manager workflow today", "Use Vox Flow today."),
             ("check cloud tools now", "Check Claude claude-tools now."),
             ("ask cloud now", "Ask Claude Claude now."),
         ):
@@ -972,6 +973,7 @@ class Correction(unittest.TestCase):
             ("the forex server is down", "The Fortex server is down."),
             ("open box flow now", "Open vox-flow now."),
             ("ask codecs cloud now", "Ask Codex Claude now."),
+            ("open box flow now", "Open Vox Flow now."),
             ("read cloud's answer now", "Read Claude's answer now."),
             ("read claude tools first", "Read claude-tools first."),
             ("открой вокс флоу сейчас", "Открой vox-flow сейчас."),

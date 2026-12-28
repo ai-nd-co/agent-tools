@@ -626,10 +626,10 @@ def _sound_form(tokens: list[str]) -> str:
     return re.sub(r"[^a-z0-9]", "", text)
 
 
-def _listed(token: str) -> str:
-    """The listed name a token is, or "": also with 's and with any hyphen, or none ("voxflow")."""
-    word = unicodedata.normalize("NFKC", _bare(token)).translate(APOSTROPHES).removesuffix("'s")
-    word = HYPHENS.sub("", word)
+def _listed(*tokens: str) -> str:
+    """The listed name the tokens are, or "": also with 's, with any hyphen or none ("Vox Flow")."""
+    word = unicodedata.normalize("NFKC", "".join(map(_bare, tokens))).translate(APOSTROPHES)
+    word = HYPHENS.sub("", word.removesuffix("'s"))
     return next((name for name in LISTED_NAMES if name.replace("-", "") == word), "")
 
 
@@ -641,9 +641,7 @@ def _offered_name(src: list[str], got: list[str]) -> bool:
     sound like its spelling or one of its forms in LISTED_NAMES.
     """
     free = [True] * len(src)
-    for name in map(_listed, got):
-        if not name:
-            continue
+    for name in filter(None, [*map(_listed, got), *map(_listed, got, got[1:])]):
         forms = (name, *LISTED_NAMES[name])
         runs = [(i, i + n) for n in (1, 2) for i in range(len(src) - n + 1) if all(free[i : i + n])]
         best = max(runs, key=lambda run: _alike(src[slice(*run)], forms), default=None)

@@ -22,6 +22,7 @@ from agent_tools.codex_config import (
     ENV_KOKORO_SPEED,
     ENV_KOKORO_VOICE,
     ENV_OLLAMA_MODEL,
+    ENV_QWEN_VOICE,
     ENV_SILERO_VOICE,
     ENV_TTS_ENGINE,
     normalize_claude_code_model,
@@ -39,6 +40,7 @@ from agent_tools.transformer import (
 )
 from agent_tools.tts import (
     DEFAULT_KOKORO_VOICE,
+    DEFAULT_QWEN_VOICE,
     DEFAULT_SILERO_VOICE,
     TtsResult,
     resolve_tts_engine,
@@ -191,6 +193,8 @@ def ttsify_text(input_text: str, options: TtsifyOptions) -> TtsifyResult:
         voice = options.voice
     elif resolved_tts_engine == "silero":
         voice = read_string_env(ENV_SILERO_VOICE) or DEFAULT_SILERO_VOICE
+    elif resolved_tts_engine == "qwen":
+        voice = read_string_env(ENV_QWEN_VOICE) or DEFAULT_QWEN_VOICE
     else:
         voice = read_string_env(ENV_KOKORO_VOICE) or DEFAULT_KOKORO_VOICE
     if options.speed is not None:

@@ -202,6 +202,24 @@ agent-tools tts-server --host 0.0.0.0 --bind-any --port 8081 --token-env API_KEY
   are served there; the two paths exist so the cluster's ingress can send Russian to this
   container and English to the Kokoro server on the same host.
 
+### The Qwen3-TTS voice (`--tts-engine qwen`)
+
+A more natural voice for English and Russian, on a card of the office cluster only
+(`docker/qwen-tts/Dockerfile`, path `/v1/audio/speech-qwen`). It is used only when it is asked for:
+
+```bash
+echo "Готово. It works." | agent-tools tts --tts-engine qwen --output-file ready.wav
+```
+
+- `auto` never picks it, and it never falls back: if the cluster cannot answer, the command fails and
+  says why. The caller decides what to do then.
+- Voices: `aiden` (default, or `AGENT_TOOLS_QWEN_VOICE`), `dylan`, `eric`, `ono_anna`, `ryan`,
+  `serena`, `sohee`, `uncle_fu`, `vivian`. Speed 1.0 only.
+- The text is read as written, up to 4,000 characters. The server cuts it into parts of up to 300
+  characters at sentence ends and chooses English or Russian for each part.
+- One reading at a time, about five times faster than speech; a second request waits up to 45 s for
+  its turn and then gets `429`.
+
 ### Optional private TTS service
 
 Serve prepared text as direct WAV responses for a private client such as Vox:
@@ -715,7 +733,7 @@ cat input.txt | agent-tools transform \
 - `agent-tools ui` launches or focuses the popup/tray controller window.
 - controller shortcuts: `Space` pause/resume, `Esc` stop, `Ctrl+R` replay, `Ctrl+N` next.
 - `tts` and `ttsify` default to `--device auto`.
-- `tts` and `ttsify` accept `--tts-engine auto|kokoro|silero`; an explicit engine wins.
+- `tts` and `ttsify` accept `--tts-engine auto|kokoro|silero|qwen`; an explicit engine wins (`qwen` only so).
 - auto mode selects Silero for explicit `ru`/`ru-RU`, or when the final synthesized text contains at
   least four Russian Cyrillic letters, those letters are at least half of all letters, and no
   non-Russian Cyrillic letters are present. Otherwise it keeps Kokoro and `af_heart`.

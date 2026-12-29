@@ -22,10 +22,12 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
+    from agent_tools.qwen_tts import QwenVoice
     from agent_tools.ttsify import TtsifyResult
 
 
@@ -56,24 +58,34 @@ MAX_REQUEST_BODY_BYTES = 64 * 1024
 MAX_OVERSIZE_DRAIN_BYTES = MAX_REQUEST_BODY_BYTES + 4 * 1024
 MAX_TEXT_CHARACTERS = 4_000
 MAX_AUDIO_BYTES = 12 * 1024 * 1024
+# 4,000 Russian characters were 308 s of sound on 2026-12-29, 14.8 MB.
+MAX_QWEN_AUDIO_BYTES = 32 * 1024 * 1024
 MAX_REQUEST_ID_CHARACTERS = 128
 MAX_TOKEN_BYTES = 512
 MIN_TOKEN_CHARACTERS = 32
 SOCKET_IO_TIMEOUT_SECONDS = 10.0
 PREWARM_TIMEOUT_SECONDS = 180.0
 SYNTHESIS_TIMEOUT_SECONDS = 180.0
+# Qwen reads a message in ten seconds or more, so a second listener waits for a turn, not for a 429.
+QWEN_QUEUE_SECONDS = 45.0
+PREWARM_REQUEST_ID = "prewarm"
 
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}\Z")
 _TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/=-]+\Z")
 _REQUEST_FIELDS = frozenset({"requestId", "text", "language"})
 # The OpenAI speech request (``POST /v1/audio/speech``), as the agent-tools remote client and the
-# office cluster's other server send it. Only Silero is served on this route: it exists so the
-# Russian voice can live in this container next to a Kokoro server that owns the English route.
+# office cluster's other server send it. The first two paths serve Silero alone, so that the Russian
+# voice can live in this container next to a Kokoro server that owns the English route; the third is
+# the Qwen container's, for both languages.
 _SPEECH_FIELDS = frozenset({"model", "voice", "input", "response_format", "speed"})
 _SPEECH_MODELS = frozenset({"silero-v5-ru", "silero", "tts-1"})
-SPEECH_ROUTES = ("/v1/audio/speech", "/v1/audio/speech-ru")
+QWEN_SPEECH_ROUTE = "/v1/audio/speech-qwen"
+SPEECH_ROUTES = ("/v1/audio/speech", "/v1/audio/speech-ru", QWEN_SPEECH_ROUTE)
+_QWEN_SPEECH_MODELS = frozenset({"qwen3-tts"})
 DEFAULT_SPEECH_VOICE = "eugene"
-SUPPORTED_ENGINES = ("kokoro", "silero")
+SUPPORTED_ENGINES = ("kokoro", "silero", "qwen")
+# What an ordinary machine serves; qwen is named explicitly, by the container that has the card.
+DEFAULT_ENGINES = ("kokoro", "silero")
 _API_TO_TTSIFY_LANGUAGE = {
     "auto": None,
     "en-US": "a",
@@ -120,6 +132,8 @@ class TtsRequest:
     language: str
     # Set only by the speech route; the private /v1/tts contract keeps the engine's default.
     voice: str | None = None
+    # Set by the qwen route alone: the other engines follow from the language.
+    engine: str | None = None
 
 
 @dataclass(frozen=True)
@@ -146,7 +160,9 @@ class TtsService:
         synthesizer: Synthesizer | None = None,
         prewarm_timeout_seconds: float = PREWARM_TIMEOUT_SECONDS,
         synthesis_timeout_seconds: float = SYNTHESIS_TIMEOUT_SECONDS,
-        engines: tuple[str, ...] = SUPPORTED_ENGINES,
+        engines: tuple[str, ...] = DEFAULT_ENGINES,
+        qwen_voice: QwenVoice | None = None,
+        qwen_queue_seconds: float = QWEN_QUEUE_SECONDS,
     ) -> None:
         if not engines or any(engine not in SUPPORTED_ENGINES for engine in engines):
             raise ValueError(
@@ -156,6 +172,8 @@ class TtsService:
         self.device = device
         self.engines = tuple(engine for engine in SUPPORTED_ENGINES if engine in engines)
         self._synthesizer = synthesizer or _synthesize_prepared_text
+        self._qwen_voice = qwen_voice
+        self._qwen_queue_seconds = qwen_queue_seconds
         self._job_lock = threading.Lock()
         self._ready = False
         self._prewarm_timeout_seconds = prewarm_timeout_seconds
@@ -167,16 +185,22 @@ class TtsService:
 
     def prewarm(self) -> None:
         self._ready = False
-        probes = (("Ready.", "en-US", "kokoro"), ("Готово.", "ru", "silero"))
+        probes = (
+            ("Ready.", "en-US", "kokoro"),
+            ("Готово.", "ru", "silero"),
+            ("Ready.", "auto", "qwen"),
+            ("Готово.", "auto", "qwen"),
+        )
         for text, language, expected_engine in probes:
             if expected_engine not in self.engines:
                 continue
             try:
                 response = self._run_synthesis_job(
-                    request_id="prewarm",
+                    request_id=PREWARM_REQUEST_ID,
                     text=text,
                     requested_language=language,
                     timeout_seconds=self._prewarm_timeout_seconds,
+                    engine="qwen" if expected_engine == "qwen" else None,
                 )
                 if response.engine != expected_engine:
                     raise InvalidSynthesizedAudio("The prewarm engine did not match.")
@@ -208,6 +232,7 @@ class TtsService:
             requested_language=request.language,
             timeout_seconds=self._synthesis_timeout_seconds,
             voice=request.voice,
+            engine=request.engine,
         )
 
     def _run_synthesis_job(
@@ -218,16 +243,31 @@ class TtsService:
         requested_language: str,
         timeout_seconds: float,
         voice: str | None = None,
+        engine: str | None = None,
     ) -> TtsAudioResponse:
         if timeout_seconds <= 0:
             raise ValueError("TTS synthesis timeout must be positive.")
-        if not self._job_lock.acquire(blocking=False):
+        acquired = (
+            self._job_lock.acquire(timeout=self._qwen_queue_seconds)
+            if engine == "qwen"
+            else self._job_lock.acquire(blocking=False)
+        )
+        if not acquired:
             raise TtsServiceBusy("The TTS service is busy.")
+        if engine == "qwen" and request_id != PREWARM_REQUEST_ID and not self._ready:
+            # The reading it waited for has timed out meanwhile: this process needs a restart.
+            self._job_lock.release()
+            raise TtsServiceUnavailable("The TTS service is not ready.")
         completed = threading.Event()
         outcome: list[TtsAudioResponse | Exception] = []
 
+        started = perf_counter()
+
         def synthesize() -> None:
             try:
+                if engine == "qwen":
+                    outcome.append(self._read_with_qwen(request_id, text, voice))
+                    return
                 result = (
                     self._synthesizer(text, requested_language, self.device)
                     if voice is None
@@ -243,6 +283,9 @@ class TtsService:
             except Exception as exc:
                 outcome.append(exc)
             finally:
+                if perf_counter() - started > timeout_seconds:
+                    # Before the lock goes to a waiting request, which then does not start.
+                    self._ready = False
                 self._job_lock.release()
                 completed.set()
 
@@ -262,6 +305,23 @@ class TtsService:
         if isinstance(result_or_error, Exception):
             raise result_or_error
         return result_or_error
+
+
+    def _read_with_qwen(self, request_id: str, text: str, voice: str | None) -> TtsAudioResponse:
+        from agent_tools.qwen_tts import load_qwen_voice
+        from agent_tools.tts import DEFAULT_QWEN_VOICE
+
+        if self._qwen_voice is None:
+            self._qwen_voice = load_qwen_voice()
+        reading = self._qwen_voice.read(text, voice=voice or DEFAULT_QWEN_VOICE)
+        return TtsAudioResponse(
+            request_id=request_id,
+            wav=reading.wav,
+            sha256=hashlib.sha256(reading.wav).hexdigest(),
+            duration_ms=_checked_wav_duration_ms(reading.wav, max_bytes=MAX_QWEN_AUDIO_BYTES),
+            engine="qwen",
+            language="ru-RU" if reading.language == "russian" else "en-US",
+        )
 
 
 class TtsHttpServer(ThreadingHTTPServer):
@@ -315,10 +375,16 @@ class TtsRequestHandler(BaseHTTPRequestHandler):
             return
         if not self._authorize():
             return
-        request = self._read_request(speech=route != "/v1/tts")
+        request = self._read_request(route)
         if request is None:
             return
-        if not self.tts_server.service.serves(request.language, request.text):
+        service = self.tts_server.service
+        served = (
+            request.engine in service.engines
+            if request.engine is not None
+            else service.serves(request.language, request.text)
+        )
+        if not served:
             self._send_json_error(
                 HTTPStatus.BAD_REQUEST,
                 "language_unavailable",
@@ -326,7 +392,7 @@ class TtsRequestHandler(BaseHTTPRequestHandler):
             )
             return
         try:
-            response = self.tts_server.service.synthesize(request)
+            response = service.synthesize(request)
         except TtsServiceBusy:
             self._send_json_error(
                 HTTPStatus.TOO_MANY_REQUESTS,
@@ -448,7 +514,7 @@ class TtsRequestHandler(BaseHTTPRequestHandler):
             extra_headers={"WWW-Authenticate": "Bearer"},
         )
 
-    def _read_request(self, *, speech: bool = False) -> TtsRequest | None:
+    def _read_request(self, route: str) -> TtsRequest | None:
         transfer_encoding = self.headers.get("Transfer-Encoding")
         if transfer_encoding:
             self._send_json_error(
@@ -515,9 +581,9 @@ class TtsRequestHandler(BaseHTTPRequestHandler):
             )
             return None
         try:
-            return (
-                _validate_speech_payload(payload) if speech else _validate_request_payload(payload)
-            )
+            if route == "/v1/tts":
+                return _validate_request_payload(payload)
+            return _validate_speech_payload(payload, qwen=route == QWEN_SPEECH_ROUTE)
         except ValueError as exc:
             code = str(exc)
             messages = {
@@ -526,10 +592,10 @@ class TtsRequestHandler(BaseHTTPRequestHandler):
                 "invalid_text": "The speech text is invalid.",
                 "text_too_long": "The speech text is too long.",
                 "invalid_language": "The speech language is invalid.",
-                "invalid_model": "The model is not served here; use silero-v5-ru.",
-                "invalid_voice": "The voice is not a Silero voice.",
+                "invalid_model": "The model is not served on this path.",
+                "invalid_voice": "The voice is unknown to this model.",
                 "invalid_response_format": "Only response_format wav is served.",
-                "invalid_speed": "Silero serves speed 1.0 only.",
+                "invalid_speed": "Only speed 1.0 is served.",
             }
             self._send_json_error(
                 HTTPStatus.BAD_REQUEST,
@@ -616,7 +682,7 @@ def run_tts_server(
     device: str,
     token_env: str | None = None,
     bind_any: bool = False,
-    engines: tuple[str, ...] = SUPPORTED_ENGINES,
+    engines: tuple[str, ...] = DEFAULT_ENGINES,
 ) -> int:
     validate_tts_server_bind(host, port, bind_any=bind_any)
     if (token_file is None) == (token_env is None):
@@ -767,16 +833,10 @@ def _synthesize_prepared_text(
         )
 
 
-def _validate_synthesized_result(
-    *,
-    request_id: str,
-    result: TtsifyResult,
-    requested_language: str,
-) -> TtsAudioResponse:
-    wav = result.tts_result.wav
+def _checked_wav_duration_ms(wav: object, *, max_bytes: int) -> int:
     if not isinstance(wav, bytes) or not wav:
         raise InvalidSynthesizedAudio("The synthesized WAV size is invalid.")
-    if len(wav) > MAX_AUDIO_BYTES:
+    if len(wav) > max_bytes:
         raise SynthesizedAudioTooLarge("The synthesized WAV is too large.")
     if len(wav) < 44 or wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
         raise InvalidSynthesizedAudio("The synthesized WAV container is invalid.")
@@ -802,6 +862,17 @@ def _validate_synthesized_result(
         or len(pcm) != frames * channels * sample_width
     ):
         raise InvalidSynthesizedAudio("The synthesized WAV format is invalid.")
+    return max(1, (frames * 1_000) // sample_rate)
+
+
+def _validate_synthesized_result(
+    *,
+    request_id: str,
+    result: TtsifyResult,
+    requested_language: str,
+) -> TtsAudioResponse:
+    wav = result.tts_result.wav
+    duration_ms = _checked_wav_duration_ms(wav, max_bytes=MAX_AUDIO_BYTES)
     engine = result.tts_result.engine
     language = _TTSIFY_TO_API_LANGUAGE.get(result.tts_result.language or "")
     expected_engine = (
@@ -825,7 +896,6 @@ def _validate_synthesized_result(
         or (expected_language is not None and language != expected_language)
     ):
         raise InvalidSynthesizedAudio("The synthesized metadata is invalid.")
-    duration_ms = max(1, (frames * 1_000) // sample_rate)
     return TtsAudioResponse(
         request_id=request_id,
         wav=wav,
@@ -853,24 +923,27 @@ def _validate_request_payload(payload: object) -> TtsRequest:
     return TtsRequest(request_id=request_id, text=text, language=language)
 
 
-def _validate_speech_payload(payload: object) -> TtsRequest:
-    """The OpenAI speech body, narrowed to what this server can honour: Silero, Russian, WAV."""
-    from agent_tools.tts import SILERO_VOICES
+def _validate_speech_payload(payload: object, *, qwen: bool = False) -> TtsRequest:
+    """The OpenAI speech body, narrowed to what the path can honour: one model's voices, WAV."""
+    from agent_tools.tts import DEFAULT_QWEN_VOICE, QWEN_VOICES, SILERO_VOICES
+
+    models = _QWEN_SPEECH_MODELS if qwen else _SPEECH_MODELS
+    voices = QWEN_VOICES if qwen else SILERO_VOICES
 
     if not isinstance(payload, dict) or not set(payload) <= _SPEECH_FIELDS:
         raise ValueError("invalid_fields")
     model = payload.get("model")
     text = payload.get("input")
-    voice = payload.get("voice", DEFAULT_SPEECH_VOICE)
+    voice = payload.get("voice", DEFAULT_QWEN_VOICE if qwen else DEFAULT_SPEECH_VOICE)
     response_format = payload.get("response_format", "wav")
     speed = payload.get("speed", 1.0)
-    if not isinstance(model, str) or model.strip().lower() not in _SPEECH_MODELS:
+    if not isinstance(model, str) or model.strip().lower() not in models:
         raise ValueError("invalid_model")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("invalid_text")
     if len(text) > MAX_TEXT_CHARACTERS:
         raise ValueError("text_too_long")
-    if not isinstance(voice, str) or voice.strip().lower() not in SILERO_VOICES:
+    if not isinstance(voice, str) or voice.strip().lower() not in voices:
         raise ValueError("invalid_voice")
     if not isinstance(response_format, str) or response_format.strip().lower() != "wav":
         raise ValueError("invalid_response_format")
@@ -884,8 +957,9 @@ def _validate_speech_payload(payload: object) -> TtsRequest:
     return TtsRequest(
         request_id=f"speech-{uuid.uuid4().hex}",
         text=text,
-        language="ru-RU",
+        language="auto" if qwen else "ru-RU",
         voice=voice.strip().lower(),
+        engine="qwen" if qwen else None,
     )
 
 

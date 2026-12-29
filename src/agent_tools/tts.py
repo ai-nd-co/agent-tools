@@ -16,8 +16,22 @@ from agent_tools.cuda_runtime import DeviceResolution, resolve_torch_device
 
 SUPPORTED_KOKORO_LANGUAGES = ("a", "b", "e", "f", "h", "i", "j", "p", "z")
 SUPPORTED_LANGUAGES = SUPPORTED_KOKORO_LANGUAGES + ("ru", "ru-RU")
-SUPPORTED_TTS_ENGINES = ("auto", "kokoro", "silero")
+SUPPORTED_TTS_ENGINES = ("auto", "kokoro", "silero", "qwen")
 SILERO_VOICES = ("aidar", "baya", "kseniya", "xenia", "eugene")
+# Qwen3-TTS lives on the office cluster only (docker/qwen-tts) and is never picked by "auto".
+QWEN_VOICES = (
+    "aiden",
+    "dylan",
+    "eric",
+    "ono_anna",
+    "ryan",
+    "serena",
+    "sohee",
+    "uncle_fu",
+    "vivian",
+)
+QWEN_MODEL_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+DEFAULT_QWEN_VOICE = "aiden"
 KOKORO_REPO_ID = "hexgrad/Kokoro-82M"
 SILERO_MODEL_ID = "snakers4/silero-models:v5_5_ru"
 DEFAULT_KOKORO_VOICE = "af_heart"
@@ -133,6 +147,9 @@ def synthesize_wav(
     ``remote`` (the cluster or an error) or ``local`` (never the cluster). ``auto`` falls back
     to local on any cluster failure and records why in ``backend_fallback_reason``; a rejected
     key is a failure like any other here, because the local engines are a complete answer.
+
+    The engine ``qwen`` exists on the cluster only: it never falls back, so a caller that asked for
+    this voice hears it or gets the reason why not.
     """
     if not text.strip():
         raise ValueError("Input text is empty.")
@@ -158,6 +175,10 @@ def synthesize_wav(
     )
 
     effective_backend = normalize_tts_backend(backend)
+    if options.engine == "qwen":
+        if effective_backend == "local":
+            raise ValueError("The qwen voice runs on the speech cluster only, never locally.")
+        effective_backend = "remote"
     fallback_reason: str | None = None
     if effective_backend in {"auto", "remote"}:
         try:
@@ -246,6 +267,26 @@ def resolve_tts_options(
             model=SILERO_MODEL_ID,
             voice=effective_voice,
             language=RUSSIAN_LANGUAGE,
+            speed=speed,
+        )
+
+    if resolved_engine == "qwen":
+        effective_voice = normalized_voice or DEFAULT_QWEN_VOICE
+        if effective_voice not in QWEN_VOICES:
+            raise ValueError(
+                f"Qwen voice {effective_voice!r} is unsupported. Choose one of {QWEN_VOICES}."
+            )
+        if normalized_language not in {None, "a", "b", RUSSIAN_LANGUAGE}:
+            raise ValueError("The qwen voice is offered for English and Russian only.")
+        if speed != 1.0:
+            raise ValueError("The qwen voice supports speed 1.0 only.")
+        return ResolvedTtsOptions(
+            requested_engine=requested_engine,
+            engine="qwen",
+            model=QWEN_MODEL_ID,
+            voice=effective_voice,
+            # For the caller's information; the server decides per part of the text.
+            language=normalized_language or (RUSSIAN_LANGUAGE if is_clearly_russian(text) else "a"),
             speed=speed,
         )
 

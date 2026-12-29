@@ -18,6 +18,7 @@ from agent_tools.codex_config import (
     ENV_KOKORO_SPEED,
     ENV_KOKORO_VOICE,
     ENV_PLAYBACK_TARGET,
+    ENV_QWEN_VOICE,
     ENV_SILERO_VOICE,
     ENV_SOURCE,
     ENV_TTS_ENGINE,
@@ -59,6 +60,7 @@ from agent_tools.transformer import (
 )
 from agent_tools.tts import (
     DEFAULT_KOKORO_VOICE,
+    DEFAULT_QWEN_VOICE,
     DEFAULT_SILERO_VOICE,
     SUPPORTED_LANGUAGES,
     SUPPORTED_TTS_ENGINES,
@@ -266,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     tts_server_parser.add_argument(
         "--engines",
         default="kokoro,silero",
-        help="Comma-separated subset of kokoro,silero to load and serve (default: both).",
+        help="Comma-separated subset of kokoro,silero,qwen (default: kokoro,silero).",
     )
     tts_server_parser.add_argument(
         "--device",
@@ -424,6 +426,8 @@ def _run_tts(args: argparse.Namespace) -> int:
         voice = args.voice
     elif resolved_tts_engine == "silero":
         voice = read_string_env(ENV_SILERO_VOICE) or DEFAULT_SILERO_VOICE
+    elif resolved_tts_engine == "qwen":
+        voice = read_string_env(ENV_QWEN_VOICE) or DEFAULT_QWEN_VOICE
     else:
         voice = read_string_env(ENV_KOKORO_VOICE) or DEFAULT_KOKORO_VOICE
     if args.speed is not None:

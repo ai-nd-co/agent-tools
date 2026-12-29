@@ -733,7 +733,7 @@ cat input.txt | agent-tools transform \
 - `agent-tools ui` launches or focuses the popup/tray controller window.
 - controller shortcuts: `Space` pause/resume, `Esc` stop, `Ctrl+R` replay, `Ctrl+N` next.
 - `tts` and `ttsify` default to `--device auto`.
-- `tts` and `ttsify` accept `--tts-engine auto|kokoro|silero`; an explicit engine wins.
+- `tts` and `ttsify` accept `--tts-engine auto|kokoro|silero|qwen`; an explicit engine wins (`qwen` only so).
 - auto mode selects Silero for explicit `ru`/`ru-RU`, or when the final synthesized text contains at
   least four Russian Cyrillic letters, those letters are at least half of all letters, and no
   non-Russian Cyrillic letters are present. Otherwise it keeps Kokoro and `af_heart`.

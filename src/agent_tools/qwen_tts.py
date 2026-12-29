@@ -12,6 +12,7 @@ import importlib
 import os
 import re
 import threading
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,8 @@ MAX_SECONDS_PER_CHARACTER = 0.2
 SPARE_SECONDS = 4.0
 ATTEMPTS = 3
 QUIET_PEAK = 0.01
+# Good readings are sound for well over half of their tenths of a second, pauses included.
+MIN_SOUNDING_SHARE = 0.4
 
 ENV_QWEN_TALKER = "AGENT_TOOLS_QWEN_TALKER"
 ENV_QWEN_CODEC = "AGENT_TOOLS_QWEN_CODEC"
@@ -72,7 +75,9 @@ def split_for_reading(text: str, *, limit: int = MAX_PART_CHARACTERS) -> list[st
 
 
 def _pieces(text: str, limit: int) -> Iterator[str]:
-    for sentence in _SENTENCE_END.split(text):
+    # A control character says nothing, and a NUL would end the text for the C library.
+    clean = "".join(" " if unicodedata.category(c) == "Cc" and c != "\n" else c for c in text)
+    for sentence in _SENTENCE_END.split(clean):
         rest = " ".join(sentence.split())
         while len(rest) > limit:
             window = rest[: limit + 1]
@@ -82,8 +87,18 @@ def _pieces(text: str, limit: int) -> Iterator[str]:
                 cut = limit
             yield rest[:cut].strip()
             rest = rest[cut:].strip()
-        if any(character.isalnum() for character in rest):
+        if rest and not _is_decoration(rest):
             yield rest
+
+
+def _is_decoration(line: str) -> bool:
+    """Dots, dashes, rules: a line of punctuation alone or of one repeated sign. A lone + or € is
+    said, so it stays."""
+    if any(character.isalnum() for character in line):
+        return False
+    if all(unicodedata.category(character)[0] in "PZ" for character in line):
+        return True
+    return len(line) >= 3 and len(set(line.replace(" ", ""))) == 1
 
 
 def language_of(text: str) -> str:
@@ -130,10 +145,17 @@ class QwenVoice:
                 raise QwenSynthesisError(f"unexpected sample rate {sample_rate}")
             sound = np.asarray(audio, dtype=np.float32).reshape(-1)
             ran_away = sound.size >= (frames - 1) / QWEN_FRAMES_PER_SECOND * QWEN_SAMPLE_RATE
-            if sound.size and np.isfinite(sound).all() and not ran_away:
-                if float(np.abs(sound).max()) >= QUIET_PEAK:
-                    return np.clip(sound, -1.0, 1.0)
+            if not ran_away and _is_speech(sound):
+                return np.clip(sound, -1.0, 1.0)
         raise QwenSynthesisError(f"no usable sound for one part after {ATTEMPTS} attempts")
+
+
+def _is_speech(sound: np.ndarray) -> bool:
+    if not sound.size or not np.isfinite(sound).all():
+        return False
+    window = min(sound.size, QWEN_SAMPLE_RATE // 10)
+    peaks = np.abs(sound[: sound.size // window * window]).reshape(-1, window).max(axis=1)
+    return float((peaks >= QUIET_PEAK).mean()) >= MIN_SOUNDING_SHARE
 
 
 def load_qwen_voice() -> QwenVoice:
@@ -150,4 +172,4 @@ def load_qwen_voice() -> QwenVoice:
         raise QwenSynthesisError(
             "qwentts-cpp-python is not installed; this engine lives in docker/qwen-tts only"
         ) from exc
-    return QwenVoice(QwenTTS(talker_path=paths[0], codec_path=paths[1]))
+    return QwenVoice(QwenTTS(talker_path=paths[0], codec_path=paths[1], log_level="error"))

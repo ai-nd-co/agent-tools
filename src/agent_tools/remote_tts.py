@@ -207,7 +207,17 @@ def _error_detail(exc: error.HTTPError) -> str:
         return raw
     if isinstance(parsed, dict) and "detail" in parsed:
         detail = parsed["detail"]
-        return detail if isinstance(detail, str) else json.dumps(detail)
+        if isinstance(detail, str):
+            return detail
+        # FastAPI's validation errors repeat the rejected input: the text that was to be spoken.
+        # Say which field and why, never its content.
+        if isinstance(detail, list):
+            return "; ".join(
+                f"{item.get('loc')}: {item.get('msg')}" for item in detail if isinstance(item, dict)
+            )
+        return "no usable detail"
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+        return str(parsed["error"].get("code") or "no usable detail")
     return raw
 
 

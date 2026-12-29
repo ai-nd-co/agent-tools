@@ -67,6 +67,7 @@ PREWARM_TIMEOUT_SECONDS = 180.0
 SYNTHESIS_TIMEOUT_SECONDS = 180.0
 # Qwen reads a message in ten seconds or more, so a second listener waits for a turn, not for a 429.
 QWEN_QUEUE_SECONDS = 45.0
+PREWARM_REQUEST_ID = "prewarm"
 
 _REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}\Z")
 _TOKEN_PATTERN = re.compile(r"[A-Za-z0-9._~+/=-]+\Z")
@@ -194,7 +195,7 @@ class TtsService:
                 continue
             try:
                 response = self._run_synthesis_job(
-                    request_id="prewarm",
+                    request_id=PREWARM_REQUEST_ID,
                     text=text,
                     requested_language=language,
                     timeout_seconds=self._prewarm_timeout_seconds,
@@ -252,6 +253,10 @@ class TtsService:
         )
         if not acquired:
             raise TtsServiceBusy("The TTS service is busy.")
+        if engine == "qwen" and request_id != PREWARM_REQUEST_ID and not self._ready:
+            # The reading it waited for has timed out meanwhile: this process needs a restart.
+            self._job_lock.release()
+            raise TtsServiceUnavailable("The TTS service is not ready.")
         completed = threading.Event()
         outcome: list[TtsAudioResponse | Exception] = []
 

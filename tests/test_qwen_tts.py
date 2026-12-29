@@ -43,6 +43,8 @@ class FakeRuntime:
         sound = np.full(int(frames / 12.5 * QWEN_SAMPLE_RATE), 0.25, dtype=np.float32)
         if kind == "silent":
             sound[:] = 0
+        if kind == "click":
+            sound[1:] = 0
         if kind == "empty":
             sound = sound[:0]
         if kind == "broken":
@@ -79,8 +81,16 @@ def test_each_part_is_read_in_its_own_language() -> None:
     assert language_of("123") == "english"
 
 
-def test_punctuation_alone_is_not_read() -> None:
-    assert split_for_reading("… --- !!!\n***") == []
+def test_decoration_is_not_read_but_a_lone_sign_is() -> None:
+    assert split_for_reading("… --- !!!\n***\n=====\n~ ~ ~") == []
+    assert " ".join(split_for_reading("2\n+\n2")) == "2 + 2"
+
+
+def test_control_characters_do_not_end_the_text() -> None:
+    assert split_for_reading("Hello\x00world\x07 again") == ["Hello world again"]
+
+
+def test_nothing_to_read_is_refused() -> None:
     with pytest.raises(QwenSynthesisError):
         QwenVoice(FakeRuntime()).read("---", voice="aiden")
 
@@ -94,7 +104,7 @@ def test_a_reading_joins_the_parts_with_a_pause() -> None:
     assert _seconds(reading.wav) == pytest.approx((7 + 9) * 0.07 + 0.15, abs=0.01)
 
 
-@pytest.mark.parametrize("kind", ["endless", "silent", "empty", "broken"])
+@pytest.mark.parametrize("kind", ["endless", "silent", "click", "empty", "broken"])
 def test_an_unusable_part_is_read_again_and_then_refused(kind: str) -> None:
     runtime = FakeRuntime(bad=[kind])
     reading = QwenVoice(runtime).read("It works.", voice="aiden")
@@ -269,3 +279,51 @@ def test_a_second_listener_waits_for_a_turn_and_not_forever() -> None:
     impatient._job_lock.acquire()
     with pytest.raises(TtsServiceBusy):
         impatient.synthesize(TtsRequest("r", "Done.", "auto", engine="qwen"))
+
+
+def test_a_waiting_request_does_not_start_on_a_server_that_timed_out() -> None:
+    from agent_tools.tts_server import TtsRequest, TtsServiceUnavailable, TtsSynthesisTimedOut
+
+    runtime = FakeRuntime()
+    service = _service(runtime, synthesis_timeout_seconds=0.2)
+    runtime.wait = 0.6
+    errors: list[type[BaseException]] = []
+
+    def listen(text: str) -> None:
+        try:
+            service.synthesize(TtsRequest("r", text, "auto", engine="qwen"))
+        except Exception as exc:
+            errors.append(type(exc))
+
+    first = threading.Thread(target=listen, args=("First.",))
+    second = threading.Thread(target=listen, args=("Second.",))
+    first.start()
+    time.sleep(0.05)
+    second.start()
+    first.join()
+    second.join()
+    assert errors == [TtsSynthesisTimedOut, TtsServiceUnavailable]
+    assert "Second." not in [call["text"] for call in runtime.calls]
+    assert service._job_lock.acquire(timeout=1)
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        ({"detail": [{"loc": ["body", "input"], "msg": "too long", "input": "my secret"}]}, "too"),
+        ({"error": {"code": "busy", "message": "my secret"}}, "busy"),
+    ],
+)
+def test_an_error_never_repeats_the_spoken_text(
+    configured: None, monkeypatch: pytest.MonkeyPatch, body: dict[str, Any], said: str
+) -> None:
+    from email.message import Message
+    from urllib.error import HTTPError
+
+    def refuse(req: Any, *, timeout: float) -> Any:
+        raise HTTPError(req.full_url, 422, "", Message(), io.BytesIO(json.dumps(body).encode()))
+
+    monkeypatch.setattr(remote_tts, "_open", refuse)
+    with pytest.raises(remote_tts.RemoteTtsError) as caught:
+        synthesize_wav("my secret", engine="qwen")
+    assert said in str(caught.value) and "secret" not in str(caught.value)

@@ -40,7 +40,7 @@ ENV_QWEN_TALKER = "AGENT_TOOLS_QWEN_TALKER"
 ENV_QWEN_CODEC = "AGENT_TOOLS_QWEN_CODEC"
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
-_SILENT_MARKS = frozenset(".…!?,;:\"'`«»“”„()[]{}<>*_#~|^•·–—")
+_SILENT_MARKS = frozenset(".…!?,;:\"'`«»“”„()[]{}*_#~|^•·–—")
 _CLAUSE_END = re.compile(r"(?<=[,;:—–])\s+")
 
 
@@ -110,9 +110,9 @@ def _pieces(text: str, limit: int) -> Iterator[str]:
 
 
 def _is_decoration(line: str) -> bool:
-    """Dots, brackets, rules: nothing one would say. A lone sign (+, -, /) is said and stays."""
+    """Dots, brackets, rules: nothing one would say. A sign (+, -, ==) is said and stays."""
     rest = [character for character in line if character not in _SILENT_MARKS and character != " "]
-    return not rest or (len(rest) >= 2 and len(set(rest)) == 1 and not rest[0].isalnum())
+    return not rest or (len(rest) >= 3 and len(set(rest)) == 1 and not rest[0].isalnum())
 
 
 def language_of(text: str) -> str | None:

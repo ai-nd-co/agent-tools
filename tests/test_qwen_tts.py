@@ -99,7 +99,7 @@ def test_numbers_take_the_language_around_them() -> None:
 
 def test_decoration_is_not_read_but_a_lone_sign_is() -> None:
     assert _texts("… --- !!!\n***\n=====\n~ ~ ~\n—") == []
-    for sign in "+-/%=":
+    for sign in ("+", "-", "/", "%", "=", "<", ">", "==", ">="):
         assert _texts(f"8\n{sign}\n2") == [f"8 {sign} 2"]
 
 

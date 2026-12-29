@@ -1,0 +1,83 @@
+# Build, check and publish the Qwen3-TTS container (docker/qwen-tts/Dockerfile) to GHCR.
+#
+# Delivery as in tts-server-image.yml: the office cluster pulls this image by DIGEST, a deploy is a
+# pull request in k3s-gpu-cluster changing the pin; the run summary prints the digest.
+#
+# A hosted runner has no card, and the engine cannot even be loaded without the driver's
+# libcuda.so.1. So the check here is what can be checked: nothing else is missing, the server runs
+# as uid 1000 and says plainly that it has no model. The voice itself is proven after the deploy.
+name: qwen-tts image
+
+on:
+  push:
+    branches: ['main', 'feat/**']
+    paths:
+      - 'docker/qwen-tts/**'
+      - 'src/**'
+      - 'pyproject.toml'
+      - 'README.md'
+      - '.dockerignore'
+      - '.github/workflows/qwen-tts-image.yml'
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/ai-nd-co/agent-tools-qwen-tts
+
+concurrency:
+  group: qwen-tts-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_SHA::12}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          docker build -f docker/qwen-tts/Dockerfile -t "$IMAGE:$tag" .
+
+      - name: Check
+        run: |
+          set -euo pipefail
+          run() { docker run --rm --network none --entrypoint "$1" "$IMAGE:$TAG" "${@:2}"; }
+          [ "$(run id -u)" = 1000 ] || { echo "::error::the server does not run as uid 1000"; exit 1; }
+          missing=$(run sh -c 'ldd /usr/local/lib/python3.12/site-packages/qwentts_cpp/lib/*.so*' | grep "not found" | awk '{print $1}' | sort -u | grep -v '^lib\(ggml\|qwen\)' || true)
+          echo "missing without a driver: $missing"
+          [ "$missing" = libcuda.so.1 ] || { echo "::error::the engine lacks more than the driver"; exit 1; }
+          run python -c "import qwentts_cpp, agent_tools.qwen_tts; print('imports')"
+          key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+          if docker run --rm --network none -e API_KEY="$key" "$IMAGE:$TAG" > out.txt 2>&1; then
+            echo "::error::the server came up without a model"; exit 1
+          fi
+          tail -3 out.txt
+          grep -q "qwen prewarm failed" out.txt || { echo "::error::it does not say what failed"; exit 1; }
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$TAG"
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            docker tag "$IMAGE:$TAG" "$IMAGE:main"
+            docker push "$IMAGE:main"
+          fi
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+          {
+            echo "## qwen-tts image"
+            echo
+            echo "Pin this in k3s-gpu-cluster:"
+            echo
+            echo '```'
+            echo "$digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$digest"

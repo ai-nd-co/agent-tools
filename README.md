@@ -202,6 +202,24 @@ agent-tools tts-server --host 0.0.0.0 --bind-any --port 8081 --token-env API_KEY
   are served there; the two paths exist so the cluster's ingress can send Russian to this
   container and English to the Kokoro server on the same host.
 
+### The Qwen3-TTS voice (`--tts-engine qwen`)
+
+A more natural voice for English and Russian, on a card of the office cluster only
+(`docker/qwen-tts/Dockerfile`, path `/v1/audio/speech-qwen`). It is used only when it is asked for:
+
+```bash
+echo "Готово. It works." | agent-tools tts --tts-engine qwen --output-file ready.wav
+```
+
+- `auto` never picks it, and it never falls back: if the cluster cannot answer, the command fails and
+  says why. The caller decides what to do then.
+- Voices: `aiden` (default, or `AGENT_TOOLS_QWEN_VOICE`), `dylan`, `eric`, `ono_anna`, `ryan`,
+  `serena`, `sohee`, `uncle_fu`, `vivian`. Speed 1.0 only.
+- The text is read as written, up to 4,000 characters. The server cuts it into parts of up to 300
+  characters at sentence ends and chooses English or Russian for each part.
+- One reading at a time, about five times faster than speech; a second request waits up to 45 s for
+  its turn and then gets `429`.
+
 ### Optional private TTS service
 
 Serve prepared text as direct WAV responses for a private client such as Vox:

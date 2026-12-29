@@ -47,6 +47,9 @@ DEFAULT_REMOTE_RU_MODEL = "silero-v5-ru"
 DEFAULT_REMOTE_RU_VOICE = "eugene"
 REMOTE_EN_PATH = "/audio/speech"
 REMOTE_RU_PATH = "/audio/speech-ru"
+# Qwen3-TTS for both languages, its own container on a card (docker/qwen-tts).
+REMOTE_QWEN_MODEL = "qwen3-tts"
+REMOTE_QWEN_PATH = "/audio/speech-qwen"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 MIN_API_KEY_CHARACTERS = 32
 MAX_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -178,11 +181,15 @@ def remote_model_and_voice(
     if options.engine == "silero":
         voice = explicit_voice.strip().lower() if explicit_voice else settings.ru_voice
         return settings.ru_model, voice
+    if options.engine == "qwen":
+        return REMOTE_QWEN_MODEL, options.voice
     return settings.en_model, options.voice
 
 
 def remote_path(options: ResolvedTtsOptions) -> str:
-    """Russian and English live on different containers behind the same host."""
+    """Each engine lives in its own container behind the same host."""
+    if options.engine == "qwen":
+        return REMOTE_QWEN_PATH
     return REMOTE_RU_PATH if options.engine == "silero" else REMOTE_EN_PATH
 
 

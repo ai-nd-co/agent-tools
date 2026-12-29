@@ -1,0 +1,5 @@
+# The voice engine (qwentts.cpp, GGML, built for CUDA 12.8) and the two CUDA libraries it links to.
+# libcuda.so.1 is the driver's and comes from the host. Installed with --no-deps: no torch anywhere.
+qwentts-cpp-python==0.5.0 --hash=sha256:cda97be7480c3e00edf17b8bdc5e128f42a7ce4347a36b699427ff4435b43ec4
+nvidia-cublas-cu12==12.8.4.1 --hash=sha256:8ac4e771d5a348c551b2a426eda6193c19aa630236b418086020df5ba9667142
+nvidia-cuda-runtime-cu12==12.8.90 --hash=sha256:adade8dcbd0edf427b7204d480d6066d33902cab2a4707dcfc48a2d0fd44ab90

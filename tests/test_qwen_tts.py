@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import wave
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
@@ -35,7 +36,7 @@ class FakeRuntime:
         self.bad = list(bad or [])
         self.wait = wait
 
-    def synthesize(self, **options: Any) -> tuple[np.ndarray, int]:
+    def stream(self, **options: Any) -> Iterator[tuple[np.ndarray, int]]:
         self.calls.append(options)
         time.sleep(self.wait)
         kind = self.bad.pop(0) if self.bad else "good"
@@ -52,7 +53,10 @@ class FakeRuntime:
             sound = sound[:0]
         if kind == "broken":
             sound[5] = np.nan
-        return sound, QWEN_SAMPLE_RATE
+        for start in range(0, sound.size, 15_360):
+            yield sound[start : start + 15_360], QWEN_SAMPLE_RATE
+            if kind == "engine error":
+                raise RuntimeError("qt_synthesize failed")
 
 
 def _texts(text: str) -> list[str]:
@@ -121,7 +125,9 @@ def test_a_reading_joins_the_parts_with_a_pause() -> None:
     assert _seconds(reading.wav) == pytest.approx((7 + 9) * 0.07 + 0.15, abs=0.01)
 
 
-@pytest.mark.parametrize("kind", ["endless", "silent", "click", "constant", "empty", "broken"])
+@pytest.mark.parametrize(
+    "kind", ["endless", "silent", "click", "constant", "empty", "broken", "engine error"]
+)
 def test_an_unusable_part_is_read_again_and_then_refused(kind: str) -> None:
     runtime = FakeRuntime(bad=[kind])
     reading = QwenVoice(runtime).read("It works.", voice="aiden")

@@ -51,7 +51,7 @@ class QwenSynthesisError(RuntimeError):
 class QwenRuntime(Protocol):
     """What is used of ``qwentts_cpp.QwenTTS``; tests stand in for it."""
 
-    def synthesize(self, **options: Any) -> tuple[np.ndarray, int]: ...
+    def stream(self, **options: Any) -> Iterator[tuple[np.ndarray, int]]: ...
 
 
 @dataclass(frozen=True)
@@ -155,12 +155,21 @@ class QwenVoice:
         seconds = len(part.text) * MAX_SECONDS_PER_CHARACTER + SPARE_SECONDS
         frames = int(seconds * QWEN_FRAMES_PER_SECOND)
         for _ in range(ATTEMPTS):
-            audio, sample_rate = self._runtime.synthesize(
-                text=part.text, lang=part.language, speaker=voice, max_new_tokens=frames
-            )
-            if sample_rate != QWEN_SAMPLE_RATE:
-                raise QwenSynthesisError(f"unexpected sample rate {sample_rate}")
-            sound = np.asarray(audio, dtype=np.float32).reshape(-1)
+            # Streamed although nobody listens yet: decoding a whole part at once took up to 1.4 GB
+            # more of the card, growing with the part's length; in small pieces it stays the same.
+            pieces: list[np.ndarray] = []
+            try:
+                for audio, sample_rate in self._runtime.stream(
+                    text=part.text, lang=part.language, speaker=voice, max_new_tokens=frames
+                ):
+                    if sample_rate != QWEN_SAMPLE_RATE:
+                        raise QwenSynthesisError(f"unexpected sample rate {sample_rate}")
+                    pieces.append(np.asarray(audio, dtype=np.float32).reshape(-1))
+            except QwenSynthesisError:
+                raise
+            except RuntimeError:  # the engine's own failures; the next attempt may do
+                continue
+            sound = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.float32)
             ran_away = sound.size >= (frames - 1) / QWEN_FRAMES_PER_SECOND * QWEN_SAMPLE_RATE
             if not ran_away and _is_speech(sound):
                 return np.clip(sound, -1.0, 1.0)

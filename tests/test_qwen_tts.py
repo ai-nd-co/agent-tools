@@ -40,16 +40,23 @@ class FakeRuntime:
         time.sleep(self.wait)
         kind = self.bad.pop(0) if self.bad else "good"
         frames = options["max_new_tokens"] if kind == "endless" else len(options["text"]) * 0.875
-        sound = np.full(int(frames / 12.5 * QWEN_SAMPLE_RATE), 0.25, dtype=np.float32)
+        size = int(frames / 12.5 * QWEN_SAMPLE_RATE)
+        sound = (0.25 * np.sin(np.arange(size) * 0.05)).astype(np.float32)
+        if kind == "constant":
+            sound[:] = 0.25
         if kind == "silent":
             sound[:] = 0
         if kind == "click":
-            sound[1:] = 0
+            sound[2:] = 0
         if kind == "empty":
             sound = sound[:0]
         if kind == "broken":
             sound[5] = np.nan
         return sound, QWEN_SAMPLE_RATE
+
+
+def _texts(text: str) -> list[str]:
+    return [part.text for part in split_for_reading(text)]
 
 
 def _seconds(wav: bytes) -> float:
@@ -59,35 +66,45 @@ def _seconds(wav: bytes) -> float:
 
 def test_parts_are_whole_sentences_and_nothing_is_lost() -> None:
     text = "One. " + "Two words here, and some more of them. " * 20 + "\n\nLast one"
-    parts = split_for_reading(text)
+    parts = _texts(text)
     assert all(len(part) <= 300 for part in parts)
     assert " ".join(parts).split() == text.split()
     assert all(part.endswith(".") for part in parts[:-1])
 
 
 def test_a_long_sentence_is_cut_at_a_clause_then_at_a_space_then_anywhere() -> None:
-    clause = split_for_reading("слово " * 30 + "слово, " + "слово " * 40)
+    clause = _texts("слово " * 30 + "слово, " + "слово " * 40)
     assert clause[0].endswith("слово,") and len(clause) == 2
-    words = split_for_reading("word " * 100)
+    words = _texts("word " * 100)
     assert " ".join(words).split() == ["word"] * 100 and max(map(len, words)) <= 300
-    assert "".join(split_for_reading("x" * 700)) == "x" * 700
+    assert "".join(_texts("x" * 700)) == "x" * 700
 
 
 def test_each_part_is_read_in_its_own_language() -> None:
     parts = split_for_reading("Готово. Смотри PR в k3s. The export works again. Всё.")
-    assert [language_of(part) for part in parts] == ["russian", "english", "russian"]
+    assert [part.language for part in parts] == ["russian", "english", "russian"]
     assert language_of("Запустил speech-stt в k3s-gpu-cluster") == "russian"
     assert language_of("The word да means yes in Russian") == "english"
-    assert language_of("123") == "english"
+    assert language_of("123") is None
+
+
+def test_numbers_take_the_language_around_them() -> None:
+    listed = split_for_reading("1. Готово\n2. Проверил\n15")
+    assert [part.language for part in listed] == ["russian"]
+    parts = split_for_reading("Итого:\n2500\n" + "9 " * 200)
+    assert len(parts) > 1 and {part.language for part in parts} == {"russian"}
+    assert {part.language for part in split_for_reading("12\n13")} == {"english"}
+    assert {part.language for part in split_for_reading("9 " * 200 + "\nготово")} == {"russian"}
 
 
 def test_decoration_is_not_read_but_a_lone_sign_is() -> None:
-    assert split_for_reading("… --- !!!\n***\n=====\n~ ~ ~") == []
-    assert " ".join(split_for_reading("2\n+\n2")) == "2 + 2"
+    assert _texts("… --- !!!\n***\n=====\n~ ~ ~\n—") == []
+    for sign in "+-/%=":
+        assert _texts(f"8\n{sign}\n2") == [f"8 {sign} 2"]
 
 
 def test_control_characters_do_not_end_the_text() -> None:
-    assert split_for_reading("Hello\x00world\x07 again") == ["Hello world again"]
+    assert _texts("Hello\x00world\x07 again") == ["Hello world again"]
 
 
 def test_nothing_to_read_is_refused() -> None:
@@ -104,7 +121,7 @@ def test_a_reading_joins_the_parts_with_a_pause() -> None:
     assert _seconds(reading.wav) == pytest.approx((7 + 9) * 0.07 + 0.15, abs=0.01)
 
 
-@pytest.mark.parametrize("kind", ["endless", "silent", "click", "empty", "broken"])
+@pytest.mark.parametrize("kind", ["endless", "silent", "click", "constant", "empty", "broken"])
 def test_an_unusable_part_is_read_again_and_then_refused(kind: str) -> None:
     runtime = FakeRuntime(bad=[kind])
     reading = QwenVoice(runtime).read("It works.", voice="aiden")
@@ -310,18 +327,21 @@ def test_a_waiting_request_does_not_start_on_a_server_that_timed_out() -> None:
 @pytest.mark.parametrize(
     ("body", "said"),
     [
-        ({"detail": [{"loc": ["body", "input"], "msg": "too long", "input": "my secret"}]}, "too"),
-        ({"error": {"code": "busy", "message": "my secret"}}, "busy"),
+        (b'{"error": {"code": "busy", "message": "my secret"}}', "busy"),
+        (b'{"detail": "my secret"}', "422"),
+        (b'{"error": {"code": "my secret"}}', "422"),
+        (b'{"detail": [{"input": "my secret' + b"x" * 4000 + b'"}]}', "422"),
+        (b"<html>my secret</html>", "422"),
     ],
 )
 def test_an_error_never_repeats_the_spoken_text(
-    configured: None, monkeypatch: pytest.MonkeyPatch, body: dict[str, Any], said: str
+    configured: None, monkeypatch: pytest.MonkeyPatch, body: bytes, said: str
 ) -> None:
     from email.message import Message
     from urllib.error import HTTPError
 
     def refuse(req: Any, *, timeout: float) -> Any:
-        raise HTTPError(req.full_url, 422, "", Message(), io.BytesIO(json.dumps(body).encode()))
+        raise HTTPError(req.full_url, 422, "", Message(), io.BytesIO(body))
 
     monkeypatch.setattr(remote_tts, "_open", refuse)
     with pytest.raises(remote_tts.RemoteTtsError) as caught:

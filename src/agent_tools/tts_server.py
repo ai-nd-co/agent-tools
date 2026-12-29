@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -260,6 +261,8 @@ class TtsService:
         completed = threading.Event()
         outcome: list[TtsAudioResponse | Exception] = []
 
+        started = perf_counter()
+
         def synthesize() -> None:
             try:
                 if engine == "qwen":
@@ -280,6 +283,9 @@ class TtsService:
             except Exception as exc:
                 outcome.append(exc)
             finally:
+                if perf_counter() - started > timeout_seconds:
+                    # Before the lock goes to a waiting request, which then does not start.
+                    self._ready = False
                 self._job_lock.release()
                 completed.set()
 

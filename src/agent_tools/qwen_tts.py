@@ -32,13 +32,15 @@ MAX_SECONDS_PER_CHARACTER = 0.2
 SPARE_SECONDS = 4.0
 ATTEMPTS = 3
 QUIET_PEAK = 0.01
-# Good readings are sound for well over half of their tenths of a second, pauses included.
+# Good readings are sound for well over half of their time, pauses included.
+SOUND_WINDOW = QWEN_SAMPLE_RATE // 50
 MIN_SOUNDING_SHARE = 0.4
 
 ENV_QWEN_TALKER = "AGENT_TOOLS_QWEN_TALKER"
 ENV_QWEN_CODEC = "AGENT_TOOLS_QWEN_CODEC"
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
+_SILENT_MARKS = frozenset(".…!?,;:\"'`«»“”„()[]{}<>*_#~|^•·–—")
 _CLAUSE_END = re.compile(r"(?<=[,;:—–])\s+")
 
 
@@ -59,18 +61,34 @@ class QwenReading:
     language: str
 
 
-def split_for_reading(text: str, *, limit: int = MAX_PART_CHARACTERS) -> list[str]:
+@dataclass(frozen=True)
+class Part:
+    text: str
+    language: str
+
+
+def split_for_reading(text: str, *, limit: int = MAX_PART_CHARACTERS) -> list[Part]:
     """Whole sentences, joined up to ``limit``; a longer one is cut at a clause, then at a space.
 
-    A change of alphabet starts a new part, so that each part can be read in its own language.
+    A change of language starts a new part. Numbers and signs have none of their own: the "1." of a
+    Russian list is read in Russian.
     """
-    parts: list[str] = []
+    texts: list[str] = []
+    languages: list[str | None] = []
     for sentence in _pieces(text, limit):
-        joined = f"{parts[-1]} {sentence}" if parts else sentence
-        if parts and len(joined) <= limit and language_of(parts[-1]) == language_of(sentence):
-            parts[-1] = joined
+        language = language_of(sentence)
+        fits = bool(texts) and len(texts[-1]) + 1 + len(sentence) <= limit
+        if fits and (language is None or languages[-1] in (None, language)):
+            texts[-1] = f"{texts[-1]} {sentence}"
+            languages[-1] = languages[-1] or language
         else:
-            parts.append(sentence)
+            texts.append(sentence)
+            languages.append(language)
+    parts: list[Part] = []
+    for index, language in enumerate(languages):
+        known = language or (parts[-1].language if parts else None)
+        following = next((later for later in languages[index:] if later), "english")
+        parts.append(Part(texts[index], known or following))
     return parts
 
 
@@ -92,21 +110,20 @@ def _pieces(text: str, limit: int) -> Iterator[str]:
 
 
 def _is_decoration(line: str) -> bool:
-    """Dots, dashes, rules: a line of punctuation alone or of one repeated sign. A lone + or € is
-    said, so it stays."""
-    if any(character.isalnum() for character in line):
-        return False
-    if all(unicodedata.category(character)[0] in "PZ" for character in line):
-        return True
-    return len(line) >= 3 and len(set(line.replace(" ", ""))) == 1
+    """Dots, brackets, rules: nothing one would say. A lone sign (+, -, /) is said and stays."""
+    rest = [character for character in line if character not in _SILENT_MARKS and character != " "]
+    return not rest or (len(rest) >= 2 and len(set(rest)) == 1 and not rest[0].isalnum())
 
 
-def language_of(text: str) -> str:
+def language_of(text: str) -> str | None:
     """Russian as soon as a fifth of the letters is Cyrillic: his Russian sentences are full of
-    names in Latin letters ("Запустил speech-stt в k3s-gpu-cluster"), the reverse hardly happens."""
+    names in Latin letters ("Запустил speech-stt в k3s-gpu-cluster"), the reverse hardly happens.
+    None without any letter."""
     letters = [character for character in text if character.isalpha()]
+    if not letters:
+        return None
     cyrillic = sum("\u0400" <= character <= "\u052f" for character in letters)
-    return "russian" if letters and cyrillic * 5 >= len(letters) else "english"
+    return "russian" if cyrillic * 5 >= len(letters) else "english"
 
 
 class QwenVoice:
@@ -127,19 +144,19 @@ class QwenVoice:
                 if sound:
                     sound.append(pause)
                 sound.append(self._read_part(part, voice))
-        languages = {language_of(part) for part in parts}
+        languages = {part.language for part in parts}
         return QwenReading(
             wav=wav_bytes(concat_audio(sound), sample_rate=QWEN_SAMPLE_RATE),
             parts=len(parts),
             language="russian" if "russian" in languages else "english",
         )
 
-    def _read_part(self, part: str, voice: str) -> np.ndarray:
-        seconds = len(part) * MAX_SECONDS_PER_CHARACTER + SPARE_SECONDS
+    def _read_part(self, part: Part, voice: str) -> np.ndarray:
+        seconds = len(part.text) * MAX_SECONDS_PER_CHARACTER + SPARE_SECONDS
         frames = int(seconds * QWEN_FRAMES_PER_SECOND)
         for _ in range(ATTEMPTS):
             audio, sample_rate = self._runtime.synthesize(
-                text=part, lang=language_of(part), speaker=voice, max_new_tokens=frames
+                text=part.text, lang=part.language, speaker=voice, max_new_tokens=frames
             )
             if sample_rate != QWEN_SAMPLE_RATE:
                 raise QwenSynthesisError(f"unexpected sample rate {sample_rate}")
@@ -153,9 +170,12 @@ class QwenVoice:
 def _is_speech(sound: np.ndarray) -> bool:
     if not sound.size or not np.isfinite(sound).all():
         return False
-    window = min(sound.size, QWEN_SAMPLE_RATE // 10)
-    peaks = np.abs(sound[: sound.size // window * window]).reshape(-1, window).max(axis=1)
-    return float((peaks >= QUIET_PEAK).mean()) >= MIN_SOUNDING_SHARE
+    whole = sound[: sound.size // SOUND_WINDOW * SOUND_WINDOW]
+    if not whole.size:
+        return False
+    # The swing inside a window, not its level: a constant value is no sound.
+    swing = np.ptp(whole.reshape(-1, SOUND_WINDOW), axis=1) / 2
+    return float((swing >= QUIET_PEAK).mean()) >= MIN_SOUNDING_SHARE
 
 
 def load_qwen_voice() -> QwenVoice:

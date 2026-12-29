@@ -56,6 +56,7 @@ MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 # What may travel in an Authorization header. Anything else (a newline above all) would make
 # http.client raise with the header's bytes in the message, which no redaction catches.
+_ERROR_CODE = re.compile(r"[a-z_]{1,40}")
 _HEADER_SAFE_KEY = re.compile(r"[A-Za-z0-9._~+/=-]+\Z")
 
 
@@ -193,8 +194,12 @@ def remote_path(options: ResolvedTtsOptions) -> str:
     return REMOTE_RU_PATH if options.engine == "silero" else REMOTE_EN_PATH
 
 
-def _error_detail(exc: error.HTTPError) -> str:
-    """The server's own words for a failure, best effort: FastAPI puts them under ``detail``."""
+def _error_detail(exc: error.HTTPError, *, code_only: bool = False) -> str:
+    """The server's own words for a failure, best effort: FastAPI puts them under ``detail``.
+
+    ``code_only`` for agent-tools' own servers, whose errors carry a code: nothing else is passed
+    on, so that no text that was to be spoken can come back in an error message.
+    """
     try:
         raw = exc.read(2048).decode("utf-8", "replace")
     except (OSError, http.client.HTTPException):
@@ -204,20 +209,14 @@ def _error_detail(exc: error.HTTPError) -> str:
     try:
         parsed = json.loads(raw)
     except ValueError:
-        return raw
+        return "" if code_only else raw
+    if code_only:
+        failure = parsed.get("error") if isinstance(parsed, dict) else None
+        code = failure.get("code") if isinstance(failure, dict) else None
+        return code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) else ""
     if isinstance(parsed, dict) and "detail" in parsed:
         detail = parsed["detail"]
-        if isinstance(detail, str):
-            return detail
-        # FastAPI's validation errors repeat the rejected input: the text that was to be spoken.
-        # Say which field and why, never its content.
-        if isinstance(detail, list):
-            return "; ".join(
-                f"{item.get('loc')}: {item.get('msg')}" for item in detail if isinstance(item, dict)
-            )
-        return "no usable detail"
-    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
-        return str(parsed["error"].get("code") or "no usable detail")
+        return detail if isinstance(detail, str) else json.dumps(detail)
     return raw
 
 
@@ -322,7 +321,7 @@ def synthesize_remote_wav(
     except RemoteTtsError:
         raise
     except error.HTTPError as exc:
-        detail = _error_detail(exc)
+        detail = _error_detail(exc, code_only=options.engine == "qwen")
         if exc.code in (401, 403):
             raise RemoteTtsError(
                 _redact(

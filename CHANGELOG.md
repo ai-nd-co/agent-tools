@@ -1,3 +1,9 @@
+## [0.11.0](https://github.com/ai-nd-co/agent-tools/compare/py-v0.10.1...py-v0.11.0) (2026-12-29)
+
+### Features
+
+* **tts:** the Qwen3-TTS voice, on the speech cluster only ([#34](https://github.com/ai-nd-co/agent-tools/issues/34)) ([5432c3e](https://github.com/ai-nd-co/agent-tools/commit/5432c3ee05ef39991896936eb4f7c4d5944847ae))
+
 ## [0.10.1](https://github.com/ai-nd-co/agent-tools/compare/py-v0.10.0...py-v0.10.1) (2026-12-28)
 
 ### Bug Fixes

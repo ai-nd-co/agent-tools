@@ -1,3 +1,9 @@
+## [0.11.1](https://github.com/ai-nd-co/agent-tools/compare/py-v0.11.0...py-v0.11.1) (2026-12-29)
+
+### Bug Fixes
+
+* **tts:** the qwen voice's share of the card stays fixed ([#35](https://github.com/ai-nd-co/agent-tools/issues/35)) ([8f3ada7](https://github.com/ai-nd-co/agent-tools/commit/8f3ada7c155278bc8acdfc6cd917d8973ed14bbd))
+
 ## [0.11.0](https://github.com/ai-nd-co/agent-tools/compare/py-v0.10.1...py-v0.11.0) (2026-12-29)
 
 ### Features
